@@ -242,6 +242,9 @@ pub struct Webland {
     /// against. Kept alongside the list above rather than instead of it: that
     /// list is what gets streamed and anchored, this is what owns the seat.
     popup_manager: PopupManager,
+    /// The size each open popup's window had when the popup was last placed:
+    /// see [`reconstrain_popups`].
+    popup_windows: HashMap<ObjectId, smithay::utils::Size<i32, Logical>>,
     /// Needed to hand the seat a selection the browser owns.
     dh: DisplayHandle,
     /// The browser's clipboard, which is what clients are given when they paste.
@@ -506,6 +509,7 @@ impl XdgShellHandler for Webland {
     ) {
         surface.with_pending_state(|state| {
             state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
         });
         surface.send_repositioned(token);
     }
@@ -1592,6 +1596,60 @@ fn x11_menu_anchor(
     })
 }
 
+/// Place open popups again when their window changes size.
+///
+/// A popup is placed once, against its window as it was when it opened, and
+/// nothing here keeps it on screen: Chrome's main menu, opened at the right
+/// edge of a maximized window, stayed where it was when the window got
+/// narrower, hanging off the window entirely. The client does not move a menu
+/// it has open, so the compositor has to, as any compositor does: by the
+/// positioner's own rules, flipping, sliding or shrinking it to fit inside
+/// the window. A client with a reactive positioner is told the new placement;
+/// for the rest it is only where the browser shows the menu.
+///
+/// Only once the window changed: at first a menu may hang past its window's
+/// edge, and that is where the client asked for it.
+fn reconstrain_popups(state: &mut Webland) {
+    state
+        .popup_windows
+        .retain(|id, _| state.popups.iter().any(|p| p.wl_surface().id() == *id));
+    for popup in &state.popups {
+        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+            continue;
+        };
+        let Some(window) = window_geometry(&root) else {
+            continue;
+        };
+        let placed = state
+            .popup_windows
+            .insert(popup.wl_surface().id(), window.size);
+        if placed.is_none_or(|size| size == window.size) {
+            continue;
+        }
+        // The positioner works relative to the parent, which for a submenu is
+        // the menu it came from, somewhere inside the window.
+        let parents = ancestry(popup.get_parent_surface(), |surface| {
+            state
+                .popups
+                .iter()
+                .find(|p| p.wl_surface() == surface)
+                .and_then(PopupSurface::get_parent_surface)
+        });
+        let offset = parents
+            .iter()
+            .filter_map(|surface| state.popups.iter().find(|p| p.wl_surface() == surface))
+            .fold(Point::<i32, Logical>::from((0, 0)), |at, parent| {
+                at + parent.with_pending_state(|s| s.geometry.loc)
+            });
+        let target = Rectangle::new(Point::from((-offset.x, -offset.y)), window.size);
+        popup.with_pending_state(|s| {
+            s.geometry = s.positioner.get_unconstrained_geometry(target);
+        });
+        // Refused for a positioner that is not reactive, which is fine.
+        let _ = popup.send_configure();
+    }
+}
+
 /// Close every popup that the newly focused surface does not belong to.
 ///
 /// This is what a pointer grab would do in a compositor that took one: a menu
@@ -2321,6 +2379,7 @@ fn stream_dirty(
     // browser puts it, which is the anchor announced with it.
     state.popup_manager.cleanup();
     state.popups.retain(PopupSurface::alive);
+    reconstrain_popups(state);
     let focused = state.focus.and_then(|id| object_for(known, id));
     let toplevels = streamed_surfaces(state);
     for surface in &toplevels {
@@ -2390,7 +2449,11 @@ fn stream_dirty(
         }
 
         let commits = tree_commits(surface);
-        if commits.is_empty() || (tracked.commits == commits && !keyframe) {
+        // A popup moves without drawing anything new: a client repositioning
+        // its menu after its window was resized acks the configure and commits
+        // no new picture, and waiting for one left the menu where it had been.
+        let moving = tracked.anchor != anchor || tracked.overlay != overlay;
+        if commits.is_empty() || (tracked.commits == commits && !keyframe && !moving) {
             continue;
         }
         // A client that commits without waiting for its frame callback (a game
@@ -2399,7 +2462,7 @@ fn stream_dirty(
         // Skipped, not dropped: the commits stay unseen, so the newest picture
         // goes out once the browser acks, and H.264 still references the last
         // frame it actually sent.
-        if !keyframe && !tracked.clock.has_room(std::time::Instant::now()) {
+        if !keyframe && !moving && !tracked.clock.has_room(std::time::Instant::now()) {
             continue;
         }
         // Prefer the client's own GPU buffer: its dimensions are known without
@@ -2821,6 +2884,7 @@ pub fn run_winit(
         held_input: Vec::new(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
+        popup_windows: HashMap::new(),
         dh: dh.clone(),
         clipboard: ClipboardData::default(),
         loop_handle: event_loop.handle(),
@@ -3139,6 +3203,7 @@ pub fn run_headless(
         held_input: Vec::new(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
+        popup_windows: HashMap::new(),
         dh: dh.clone(),
         clipboard: ClipboardData::default(),
         loop_handle: event_loop.handle(),
