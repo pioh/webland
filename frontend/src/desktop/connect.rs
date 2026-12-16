@@ -296,6 +296,7 @@ fn reload_when_back() {
 /// their size through it; maximized and snapped ones are fitted to the new one.
 fn follow_window(transport: Rc<WebSocketTransport>, scene: Scene) {
     let listener = Closure::<dyn FnMut()>::new(move || {
+        note_page_resize(&scene);
         if let Some(size) = window_size()
             && let Ok(frame) = encode(&ClientMessage::Resize {
                 size,
@@ -313,12 +314,43 @@ fn follow_window(transport: Rc<WebSocketTransport>, scene: Scene) {
         for (id, zone) in snapped {
             scene.apply_snap(id, zone, &transport);
         }
+        // A page for one window sizes that window and nothing else, and the
+        // desktop's `Resize` above is not for it: the window is maximized to
+        // this page again, or it stayed at the old size and was scaled.
+        if let Some(solo) = crate::scene::solo_window()
+            && scene.is_maximized(solo)
+        {
+            scene.set_maximized_with_transport(solo, true, &transport);
+        }
     });
     if let Some(window) = web_sys::window() {
         let _ =
             window.add_event_listener_with_callback("resize", listener.as_ref().unchecked_ref());
     }
     listener.forget();
+}
+
+/// How long after its last resize a page waits for windows of the new size
+/// before it scales one that is still bigger than the page.
+const PAGE_RESIZE_SETTLE_MS: i32 = 1500;
+
+/// The page is being resized: no window is scaled to fit until it has been
+/// still for [`PAGE_RESIZE_SETTLE_MS`].
+fn note_page_resize(scene: &Scene) {
+    let page_size = scene.page_size;
+    let generation = page_size.get_untracked().0 + 1;
+    page_size.set((generation, true));
+    let settled = Closure::once_into_js(move || {
+        if page_size.get_untracked().0 == generation {
+            page_size.set((generation, false));
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            settled.unchecked_ref(),
+            PAGE_RESIZE_SETTLE_MS,
+        );
+    }
 }
 
 /// A layout picked in the settings applies at once. The first run is the

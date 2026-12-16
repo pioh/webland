@@ -138,6 +138,9 @@ pub struct Scene {
     pub cursors: RwSignal<Arc<HashMap<String, CursorArt>>>,
     /// Active window resize gesture: (`window_id`, `ActiveResize`)
     pub resizing: RwSignal<Option<(u64, ActiveResize)>>,
+    /// Bumped whenever this page's own size changes, and set while it is
+    /// changing: see `desktop::style::fit`.
+    pub page_size: RwSignal<(u64, bool)>,
     /// Active window titlebar drag gesture: (`window_id`, Grab)
     pub titlebar_drag: RwSignal<Option<(u64, Grab)>>,
     /// Active window titlebar context menu: (`window_id`, `client_x`, `client_y`)
@@ -206,6 +209,7 @@ impl Scene {
             cursor_icon: RwSignal::new(String::from("default")),
             cursors: RwSignal::new(Arc::default()),
             resizing: RwSignal::new(None),
+            page_size: RwSignal::new((0, false)),
             titlebar_drag: RwSignal::new(None),
             titlebar_menu: RwSignal::new(None),
             launcher_open: RwSignal::new(false),

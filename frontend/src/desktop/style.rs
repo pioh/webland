@@ -23,7 +23,17 @@ const FIT_SLACK: f64 = 16.0;
 /// Only the picture is scaled. A click is mapped from the canvas's own
 /// coordinates, which a transform leaves as they were, so it lands where it
 /// was aimed.
-fn fit(window: &WindowState) -> Option<(f64, f64, f64)> {
+///
+/// Not while this page is being resized, nor for a moment after. The page
+/// that sizes the window has asked for a new size by then, and the window
+/// is still the old one until the client draws again: scaled to fit, it
+/// shrank once by the scale and again when the smaller window came, and grew
+/// back only after. A page that does not size it fits it once that settles.
+fn fit(scene: StoredValue<Scene, LocalStorage>, window: &WindowState) -> Option<(f64, f64, f64)> {
+    let (_, resizing) = scene.with_value(|scene| scene.page_size.get());
+    if resizing {
+        return None;
+    }
     let (width, height) = frame_size(window.width, window.height, window.decorated);
     let (room_w, room_h) = desktop_bounds();
     if width <= room_w + FIT_SLACK && height <= room_h + FIT_SLACK {
@@ -100,7 +110,8 @@ pub fn frame(scene: StoredValue<Scene, LocalStorage>, id: u64, workspace: u32) -
             scaled(scale),
         );
     }
-    let (scale, x, y) = fit(&window).unwrap_or((1.0, f64::from(window.x), f64::from(window.y)));
+    let (scale, x, y) =
+        fit(scene, &window).unwrap_or((1.0, f64::from(window.x), f64::from(window.y)));
     format!(
         "left:{x}px; top:{y}px; z-index:{}; width:{}px; {}{}",
         window.z,
@@ -123,7 +134,8 @@ fn anchored(
     let (x, y, z, root, scale) = if let Some(up) = parent.parent {
         anchored(scene, up)?
     } else {
-        let (scale, x, y) = fit(&parent).unwrap_or((1.0, f64::from(parent.x), f64::from(parent.y)));
+        let (scale, x, y) =
+            fit(scene, &parent).unwrap_or((1.0, f64::from(parent.x), f64::from(parent.y)));
         (x, y, parent.z, parent, scale)
     };
     let ratio = pixel_ratio();
