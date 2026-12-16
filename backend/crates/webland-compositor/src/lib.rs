@@ -1483,11 +1483,32 @@ fn capture(
     // A client with subsurfaces has to be composited, which needs a renderer,
     // so under winit, which has none to spare here, such a window sends nothing.
     if !get_children(surface).is_empty() {
-        return capture_tree(renderer?, surface, scale);
+        let renderer = renderer?;
+        let captured = capture_tree(renderer, surface, scale);
+        release_readback(renderer);
+        return captured;
     }
-    match capture_shm(surface) {
-        Some(captured) => Some(captured),
-        None => capture_dmabuf(renderer?, surface),
+    if let Some(captured) = capture_shm(surface) {
+        return Some(captured);
+    }
+    let renderer = renderer?;
+    let captured = capture_dmabuf(renderer, surface);
+    release_readback(renderer);
+    captured
+}
+
+/// Free what a readback left behind: the pixel buffer and its mapping, the
+/// framebuffer it read through, the textures, and imports of client buffers
+/// that are gone.
+///
+/// `GlesRenderer` only queues these when they drop, and deletes the queue when
+/// a frame finishes. A readback renders no frame, so without this every
+/// captured dmabuf frame kept a whole window's worth of driver memory, and a
+/// browser playing anything ran the server out of memory in minutes. The
+/// pixels are already copied out by the time this runs.
+fn release_readback(renderer: &mut GlesRenderer) {
+    if let Err(err) = renderer.cleanup_texture_cache() {
+        tracing::debug!(%err, "renderer cleanup failed");
     }
 }
 
