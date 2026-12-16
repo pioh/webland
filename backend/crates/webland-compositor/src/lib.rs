@@ -2771,7 +2771,15 @@ fn apply_sizes(state: &mut Webland, known: &HashMap<ObjectId, Tracked>, sizes: S
             if !state.measured {
                 state.resize_x11();
                 for toplevel in state.xdg_shell_state.toplevel_surfaces() {
-                    state.open(toplevel);
+                    // A window someone shows on its own is theirs to size,
+                    // whoever sizes the desktop: opened again at the desktop's
+                    // size, it shrank under the person working in it.
+                    let owned = known
+                        .get(&toplevel.wl_surface().id())
+                        .is_some_and(|tracked| state.viewers.owned(tracked.id));
+                    if !owned {
+                        state.open(toplevel);
+                    }
                 }
             }
         }

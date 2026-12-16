@@ -195,6 +195,11 @@ impl Viewers {
         })
     }
 
+    /// Whether someone shows this window on its own, and so sizes it.
+    pub(crate) fn owned(&self, id: SurfaceId) -> bool {
+        self.owner(id).is_some()
+    }
+
     /// Who is looking at a window: those showing it on their own, and those
     /// whose last click was on it.
     pub(crate) fn watching(&self, id: SurfaceId) -> Vec<String> {
