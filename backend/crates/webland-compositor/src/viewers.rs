@@ -11,6 +11,10 @@
 //! while a tab left open somewhere does not keep the desktop its size for good.
 //! What the others ask for is remembered and applied the moment one of them
 //! takes over, or the sizer leaves. Watching never changes anything.
+//!
+//! The keyboard is the same story with the focus: there is one seat, and keys
+//! go wherever the browser that clicked last put it. Each viewer's own last
+//! choice is kept, so its keys go to the window it shows as focused.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -51,6 +55,7 @@ struct Seen {
     refresh: Option<ClientMessage>,
     /// The last `SetMaximized` or `SetSize` for each window, oldest first.
     windows: Vec<(SurfaceId, ClientMessage)>,
+    focus: Option<SurfaceId>,
 }
 
 impl Viewers {
@@ -65,6 +70,7 @@ impl Viewers {
                 screen: None,
                 refresh: None,
                 windows: Vec::new(),
+                focus: None,
             }
         })
     }
@@ -84,6 +90,15 @@ impl Viewers {
             _ => return true,
         }
         self.sizer == Some(viewer)
+    }
+
+    /// The window this viewer last raised.
+    pub(crate) fn focused(&mut self, viewer: Viewer, id: SurfaceId) {
+        self.seen(viewer).focus = Some(id);
+    }
+
+    pub(crate) fn focus(&self, viewer: Viewer) -> Option<SurfaceId> {
+        self.each.get(&viewer)?.focus
     }
 
     /// `viewer` pressed a button or a key at `now`. When the sizer has been
@@ -205,5 +220,15 @@ mod tests {
         assert!(viewers.sizes(2, &resize(900)));
         assert_eq!(viewers.left(2), NOTHING);
         assert!(viewers.sizes(4, &resize(640)));
+    }
+
+    #[test]
+    fn each_keeps_its_own_focus() {
+        let mut viewers = Viewers::default();
+        viewers.focused(1, SurfaceId(3));
+        viewers.focused(2, SurfaceId(5));
+        assert_eq!(viewers.focus(1), Some(SurfaceId(3)));
+        assert_eq!(viewers.focus(2), Some(SurfaceId(5)));
+        assert_eq!(viewers.focus(9), None);
     }
 }

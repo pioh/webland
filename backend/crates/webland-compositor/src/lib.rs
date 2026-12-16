@@ -2048,6 +2048,7 @@ fn drain_client(
                 // where it was: see [`is_menu`].
                 if !object_for(known, id).is_some_and(|object| is_menu(state, &object)) {
                     state.focus = Some(id);
+                    state.viewers.focused(viewer, id);
                     focus_changed = true;
                 }
             }
@@ -2128,7 +2129,7 @@ fn drain_client(
     // everything else that never grew a Wayland backend, drawn but dead.
     let focused = state.focus.and_then(|id| object_for(known, id));
     let surfaces = streamed_surfaces(state);
-    let target = surfaces
+    let mut target = surfaces
         .iter()
         .find(|surface| Some(surface.id()) == focused)
         .or_else(|| surfaces.iter().find(|s| !is_menu(state, &s.id())))
@@ -2186,6 +2187,24 @@ fn drain_client(
             if !replay.is_empty() {
                 taken_over = Some(replay);
             }
+        }
+        // Keys go where this viewer last clicked, which is the window its own
+        // page shows as focused, not wherever another viewer clicked since.
+        if matches!(event, InputEvent::Key { .. })
+            && let Some(id) = state.viewers.focus(viewer)
+            && state.focus != Some(id)
+            && let Some(surface) = object_for(known, id)
+                .and_then(|object| surfaces.iter().find(|s| s.id() == object))
+                .cloned()
+        {
+            state.focus = Some(id);
+            dismiss_popups(state, Some(surface.id()));
+            state.activate_x11(Some(&surface.id()));
+            let focus = state.keyboard_focus(&surface);
+            if keyboard.current_focus().as_ref() != Some(&focus) {
+                keyboard.set_focus(state, Some(focus), SERIAL_COUNTER.next_serial());
+            }
+            target = Some(surface);
         }
         // The pointer follows the cursor. A motion or a wheel names the
         // surface the browser delivered it to, which is the window under the
