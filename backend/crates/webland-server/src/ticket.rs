@@ -1,5 +1,4 @@
-//! A signed cookie standing in for the proxy's token, for a front door that
-//! cannot add headers of its own but can let a page through to us.
+//! The signed cookie that lets people in on the proxy's listener.
 //!
 //! The site that logs people in issues the cookie itself:
 //! `v1.<payload>.<signature>`, where the payload is unpadded base64url of
@@ -65,6 +64,16 @@ pub fn encode_component(text: &str) -> String {
     out
 }
 
+/// A ticket as the proxy issues one, for tests elsewhere.
+#[cfg(test)]
+pub fn sign(claims: &str, key: &[u8]) -> String {
+    let payload = URL_SAFE_NO_PAD.encode(claims);
+    let mut mac = HmacSha256::new_from_slice(key).unwrap();
+    mac.update(format!("v1.{payload}").as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("v1.{payload}.{signature}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,13 +105,6 @@ mod tests {
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
-    }
-
-    fn sign(claims: &str, key: &[u8]) -> String {
-        let payload = URL_SAFE_NO_PAD.encode(claims);
-        let signature =
-            URL_SAFE_NO_PAD.encode(hmac_sha256(key, format!("v1.{payload}").as_bytes()));
-        format!("v1.{payload}.{signature}")
     }
 
     #[test]

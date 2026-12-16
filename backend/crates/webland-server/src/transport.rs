@@ -918,19 +918,20 @@ mod tests {
         );
     }
 
-    /// A socket request as the browser makes it, with the session cookie if given.
-    /// The proxy's listener lets in only what carries its token, whatever
-    /// session cookie comes with it, and the token opens nothing on the
-    /// greeter's listener.
+    /// The proxy's listener lets in only what carries a cookie the proxy
+    /// signed, whatever session cookie comes with it, and that cookie opens
+    /// nothing on the greeter's listener.
     #[tokio::test]
-    async fn the_proxy_listener_takes_its_token_and_nothing_else() {
+    async fn the_proxy_listener_takes_its_cookie_and_nothing_else() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("webland-proxy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("token");
         std::fs::write(&file, "s3cret-token\n").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let proxy = std::sync::Arc::new(crate::auth::Proxy::new(file).unwrap());
+        let proxy = std::sync::Arc::new(
+            crate::auth::Proxy::with(file, Some(String::from("ticket")), None).unwrap(),
+        );
 
         let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let local_addr = local.local_addr().unwrap();
