@@ -235,6 +235,15 @@ fn apply(scene: &Scene, ack: &WebSocketTransport, message: ServerMessage) {
     // hanging off the bottom. One the tab remembers goes back where it was,
     // fitted again if it was snapped, to a screen that may have changed size
     // since; a dialog or a fixed-size window keeps its own size.
+    // On a page for one window, a window that an application started from
+    // this page opened is shown instead: the page draws one window only.
+    if let Some((id, false)) = fresh
+        && crate::scene::solo_window().is_some_and(|solo| solo != id.0)
+        && crate::scene::take_launched()
+    {
+        crate::scene::go_to_window(id.0);
+        return;
+    }
     if let Some((id, floating)) = fresh {
         if let Some(zone) = scene.remembered_snap(id) {
             scene.apply_snap(id.0, zone, ack);

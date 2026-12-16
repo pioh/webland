@@ -62,8 +62,8 @@ fn page_parameter(name: &str) -> Option<String> {
 }
 
 /// The one window this page shows, when it was opened by a link to that
-/// window (`?window=<id>`): no panel and no other windows, just that one and
-/// what hangs off it, filling the page.
+/// window (`?window=<id>`): no other windows, just that one and what hangs
+/// off it, filling the desktop above the panel.
 #[must_use]
 pub fn solo_window() -> Option<u64> {
     thread_local! {
@@ -81,6 +81,54 @@ pub fn agent_viewer() -> bool {
         static AGENT: bool = page_parameter("viewer").as_deref() == Some("agent");
     }
     AGENT.with(|agent| *agent)
+}
+
+/// The page for one window, keeping what else this page said about itself
+/// (an agent stays an agent).
+#[must_use]
+pub fn window_page(id: u64) -> String {
+    if agent_viewer() {
+        format!("/?window={id}&viewer=agent")
+    } else {
+        format!("/?window={id}")
+    }
+}
+
+/// Go to the page for window `id`.
+pub fn go_to_window(id: u64) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().set_href(&window_page(id));
+    }
+}
+
+thread_local! {
+    /// When a page for one window last started an application, so the window
+    /// that application opens can take the page over.
+    static LAUNCHED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long after a launch a new window is taken for the one it opened.
+const LAUNCH_WAIT_MS: f64 = 20_000.0;
+
+/// A page for one window started an application.
+pub fn note_launch() {
+    if solo_window().is_some() {
+        LAUNCHED.with(|at| at.set(Some(js_sys::Date::now())));
+    }
+}
+
+/// Whether a window that has just appeared is the one this page's launch
+/// opened: the first new one within [`LAUNCH_WAIT_MS`] of it. Asking answers
+/// once.
+#[must_use]
+pub fn take_launched() -> bool {
+    LAUNCHED.with(|at| {
+        let fresh = at
+            .get()
+            .is_some_and(|t| js_sys::Date::now() - t < LAUNCH_WAIT_MS);
+        at.set(None);
+        fresh
+    })
 }
 
 /// Where to go back to from a page for one window: the page's own `back`
@@ -120,10 +168,7 @@ pub fn desktop_bounds() -> (f64, f64) {
         .as_ref()
         .and_then(web_sys::Window::document)
         .and_then(|document| document.query_selector("#webland-panel").ok().flatten())
-        // A page showing one window has no panel at all.
-        .map_or(if solo_window().is_some() { 0.0 } else { 40.0 }, |p| {
-            f64::from(p.client_height())
-        });
+        .map_or(40.0, |p| f64::from(p.client_height()));
     let height = window
         .as_ref()
         .and_then(|w| w.inner_height().ok())

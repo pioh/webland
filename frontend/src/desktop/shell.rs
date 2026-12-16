@@ -251,7 +251,7 @@ pub fn Desktop() -> impl IntoView {
                     }
                 })
             }}
-            {solo.is_none().then(|| view! { <Panel scene=scene transport=transport /> })}
+            <Panel scene=scene transport=transport />
             <AltTabModal scene=scene transport=transport />
             <ToastContainer scene=scene transport=transport />
         </main>

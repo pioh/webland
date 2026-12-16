@@ -65,6 +65,8 @@ pub fn Launcher(
                 .map_or_else(|| String::from("Application"), |a| a.name.clone())
         });
         scene.with_value(|s| s.show_toast(format!("Starting {name}"), None));
+        // On a page for one window, the window it opens takes the page over.
+        crate::scene::note_launch();
         if let Some(transport) = transport.get_value()
             && let Ok(frame) = encode(&ClientMessage::Launch { id })
         {

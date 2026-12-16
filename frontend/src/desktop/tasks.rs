@@ -123,6 +123,14 @@ fn activate(
     id: u64,
 ) {
     scene.with_value(|s| s.launcher_open.set(false));
+    // A page for one window shows another by going to that window's page:
+    // it draws one window only, so raising another here would show nothing.
+    if let Some(solo) = crate::scene::solo_window() {
+        if id != solo {
+            crate::scene::go_to_window(id);
+        }
+        return;
+    }
     let focused = scene.with_value(|s| s.focused.get() == Some(id));
     let minimized = scene.with_value(|s| {
         s.windows
