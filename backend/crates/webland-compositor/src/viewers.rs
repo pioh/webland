@@ -95,6 +95,9 @@ struct Seen {
     solo: Option<SurfaceId>,
     /// An agent rather than a person.
     agent: bool,
+    /// The windows this viewer does not show: minimized, on another
+    /// workspace, or not the one window it shows.
+    hidden: Vec<SurfaceId>,
 }
 
 impl Seen {
@@ -109,6 +112,7 @@ impl Seen {
             name: String::new(),
             solo: None,
             agent: false,
+            hidden: Vec::new(),
         }
     }
 }
@@ -273,6 +277,25 @@ impl Viewers {
                 .max()
         };
         fastest(false).or_else(|| fastest(true))
+    }
+
+    /// Note whether this viewer shows a window.
+    pub(crate) fn visible(&mut self, viewer: Viewer, id: SurfaceId, visible: bool) {
+        let hidden = &mut self.seen(viewer).hidden;
+        hidden.retain(|window| *window != id);
+        if !visible {
+            hidden.push(id);
+        }
+    }
+
+    /// Whether nobody shows a window, so it need only be kept current.
+    ///
+    /// Every viewer's say, not the last one's: a page showing one window says
+    /// every other is hidden, and the desktop beside it shows them all. One
+    /// page's word for everybody throttled a window to two frames a second on
+    /// the screen of someone looking straight at it.
+    pub(crate) fn hidden(&self, id: SurfaceId) -> bool {
+        !self.each.is_empty() && self.each.values().all(|seen| seen.hidden.contains(&id))
     }
 
     /// The window this viewer last raised.
@@ -440,6 +463,26 @@ mod tests {
         assert_eq!(viewers.left(1), vec![resize(800), maximize(7, 800)]);
         assert!(viewers.sizes(2, &resize(1024)));
         assert_eq!(viewers.refresh(), Some(60_000));
+    }
+
+    #[test]
+    fn a_window_is_hidden_only_when_every_viewer_hides_it() {
+        let mut viewers = Viewers::default();
+        viewers.joined(1, String::from("Desktop"), None, false);
+        viewers.joined(2, String::from("One window"), Some(SurfaceId(7)), false);
+        assert!(!viewers.hidden(SurfaceId(8)));
+        // The one-window page hides the rest; the desktop still shows them.
+        viewers.visible(2, SurfaceId(8), false);
+        assert!(!viewers.hidden(SurfaceId(8)));
+        viewers.visible(1, SurfaceId(8), false);
+        assert!(viewers.hidden(SurfaceId(8)));
+        viewers.visible(1, SurfaceId(8), true);
+        assert!(!viewers.hidden(SurfaceId(8)));
+        // Whoever shows it leaving leaves it hidden.
+        viewers.visible(1, SurfaceId(8), false);
+        viewers.visible(1, SurfaceId(8), true);
+        viewers.left(1);
+        assert!(viewers.hidden(SurfaceId(8)));
     }
 
     #[test]

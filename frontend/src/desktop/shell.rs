@@ -14,7 +14,7 @@ use webland_protocol::{ClientMessage, encode};
 
 use crate::latency::Latency;
 use crate::scene::{
-    CursorArt, Scene, SnapZone, WindowState, back_link, desktop_bounds, pixel_ratio, pixels,
+    CursorArt, Scene, SnapZone, back_link, desktop_bounds, pixel_ratio, pixels, shown_with,
     solo_window, whole_blocks,
 };
 
@@ -266,31 +266,6 @@ fn closed_words() -> (&'static str, &'static str) {
     } else {
         ("This window has been closed.", "← Back")
     }
-}
-
-/// Whether window `id` is `solo` or hangs off it: a menu of a menu of it, say,
-/// or a dialog it opened ("Save as", a bookmark's editor) and that dialog's
-/// menus. The chain is the compositor's to report, and a broken one ends the
-/// search.
-fn shown_with(all: &[WindowState], id: u64, solo: u64) -> bool {
-    let mut at = id;
-    for _ in 0..16 {
-        if at == solo {
-            return true;
-        }
-        let Some(window) = all.iter().find(|w| w.id == at) else {
-            return false;
-        };
-        let Some(parent) = window
-            .parent
-            .map(|anchor| anchor.parent.0)
-            .or(window.transient_for)
-        else {
-            return false;
-        };
-        at = parent;
-    }
-    false
 }
 
 /// Where the virtual cursor is drawn, and whether it is drawn at all: not while

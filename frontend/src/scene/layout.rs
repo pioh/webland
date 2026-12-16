@@ -207,6 +207,14 @@ impl Scene {
     /// Follows child popups/anchors up to their root parent window.
     #[must_use]
     pub fn is_visible(&self, mut id: SurfaceId) -> bool {
+        // A page showing one window shows nothing else.
+        if let Some(solo) = geometry::solo_window()
+            && !self
+                .windows
+                .with_untracked(|ws| super::shown_with(ws, id.0, solo))
+        {
+            return false;
+        }
         let current_ws = self.workspace.get_untracked();
         self.windows.with_untracked(|ws| {
             for _ in 0..10 {

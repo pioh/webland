@@ -26,4 +26,4 @@ pub use geometry::{
 };
 pub use settings::{Bindings, Settings};
 pub use state::{CursorArt, Scene};
-pub use window::{AltTabState, Toast, WindowState};
+pub use window::{AltTabState, Toast, WindowState, shown_with};

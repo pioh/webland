@@ -90,3 +90,28 @@ impl WindowState {
         self.parent.is_none() && self.overlay.is_none()
     }
 }
+
+/// Whether window `id` is `solo` or hangs off it: a menu of a menu of it, say,
+/// or a dialog it opened ("Save as", a bookmark's editor) and that dialog's
+/// menus. The chain is the compositor's to report, and a broken one ends the
+/// search.
+pub fn shown_with(all: &[WindowState], id: u64, solo: u64) -> bool {
+    let mut at = id;
+    for _ in 0..16 {
+        if at == solo {
+            return true;
+        }
+        let Some(window) = all.iter().find(|w| w.id == at) else {
+            return false;
+        };
+        let Some(parent) = window
+            .parent
+            .map(|anchor| anchor.parent.0)
+            .or(window.transient_for)
+        else {
+            return false;
+        };
+        at = parent;
+    }
+    false
+}

@@ -1242,9 +1242,10 @@ const INITIAL_FRAME_CREDIT: i32 = 2;
 /// sent, and no ack can arrive, a deadlock).
 const IDLE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How often a hidden surface (minimized, or on another workspace) is sent a
-/// frame: the browser says which are hidden (`ClientMessage::SurfaceVisible`)
-/// and they idle at two a second, enough to stay current without costing the
+/// How often a hidden surface (minimized, on another workspace, or left out of
+/// a page that shows one window) is sent a frame: each page says which it
+/// hides (`ClientMessage::SurfaceVisible`), a surface is hidden when every
+/// page hides it, and then it idles at two a second, enough to stay current without costing the
 /// encoder, the socket or the decoder what a visible window does.
 const HIDDEN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -2493,9 +2494,7 @@ fn drain_client(
                 }
             }
             ClientMessage::SurfaceVisible { id, visible } => {
-                if let Some(tracked) = known.values_mut().find(|tracked| tracked.id == id) {
-                    tracked.clock.hidden = !visible;
-                }
+                state.viewers.visible(viewer, id, visible);
             }
             ClientMessage::RequestKeyframe => {
                 state.keyframe = true;
@@ -2606,6 +2605,10 @@ fn drain_client(
     }
 
     apply_sizes(state, known, sizes);
+    apply_refresh(state);
+    for tracked in known.values_mut() {
+        tracked.clock.hidden = state.viewers.hidden(tracked.id);
+    }
 
     // Input goes to the surface the browser raised; before it has raised
     // anything, to whichever surface exists.
@@ -2750,7 +2753,6 @@ fn drain_client(
         }
         apply_sizes(state, known, sizes);
     }
-    apply_refresh(state);
 }
 
 /// Draw at the pace of the fastest screen watching ([`viewers::Viewers::refresh`]),
