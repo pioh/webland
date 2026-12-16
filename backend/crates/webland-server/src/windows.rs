@@ -66,6 +66,9 @@ pub async fn close(
         return error(StatusCode::NOT_FOUND, "no such window");
     };
     tracing::info!(user = %identity.key, id, title = %window.title, "closing a window on request");
+    if let Some(audit) = crate::audit::audit() {
+        audit.asked_close(&identity, false, id, "api");
+    }
     if client.send(FromViewer::Close(SurfaceId(id))).is_err() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -88,6 +91,9 @@ pub async fn open(
         Some(_) => return error(StatusCode::BAD_REQUEST, "only an http(s) address opens"),
     };
     tracing::info!(user = %identity.key, ?url, "opening a browser window on request");
+    if let Some(audit) = crate::audit::audit() {
+        audit.asked_open(&identity, false, "api");
+    }
     if client.send(FromViewer::Open(url)).is_err() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,

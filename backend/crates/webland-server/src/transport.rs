@@ -177,6 +177,9 @@ impl Arrival {
             agent,
         } = self;
         tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, ?window, agent, "viewer");
+        if let Some(audit) = crate::audit::audit() {
+            audit.joined(&identity, window, agent);
+        }
         let _ = client.send(FromViewer::Joined {
             viewer,
             name: identity.name.clone(),
@@ -364,6 +367,7 @@ async fn serve_connection(
     static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let solo = arrival.window;
+    let agent = arrival.agent;
     let identity = arrival.announce(viewer, peer, &client_tx);
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
@@ -473,6 +477,7 @@ async fn serve_connection(
                     }
                 }
                 Some(message) => {
+                    crate::audit::heard(&identity, agent, &message);
                     let _ = client_tx.send(FromViewer::Message(viewer, message));
                 }
                 None => break,
@@ -481,6 +486,7 @@ async fn serve_connection(
         }
     }
     pump.abort();
+    crate::audit::left(&identity, solo, agent);
     let _ = client_tx.send(FromViewer::Left(viewer));
     tracing::info!(%peer, viewer, user = %identity.key, "browser disconnected");
 }
@@ -526,6 +532,19 @@ pub fn spawn_server(
                 // The tray is the session's, not a browser's: it is watched for
                 // as long as the server runs, and every connected browser is
                 // told the same list.
+                // The journal hears what every page hears.
+                if let Some(audit) = crate::audit::audit() {
+                    let mut heard = sink.subscribe();
+                    tokio::spawn(async move {
+                        loop {
+                            match heard.recv().await {
+                                Ok(message) => audit.observe(&message),
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                    });
+                }
                 let tray = Tray::start(sink.clone(), bus.as_deref()).await;
                 let notifications = Notifications::start(sink.clone(), bus.as_deref()).await;
 
@@ -658,6 +677,7 @@ fn routes() -> Router<AppState> {
             get(|| async { axum::http::StatusCode::NO_CONTENT }),
         )
         .route("/api/windows", get(crate::windows::list))
+        .route("/api/audit", get(crate::audit::get))
         .route(
             "/api/windows/new",
             axum::routing::post(crate::windows::open),
@@ -950,37 +970,41 @@ mod tests {
             None,
         );
 
-        let with_token = |addr, token: Option<&str>, cookie: Option<&str>| {
-            let mut request = browser(addr, cookie);
-            if let Some(token) = token {
-                let headers = request.headers_mut();
-                headers.insert("x-webland-proxy-token", token.parse().unwrap());
-                headers.insert("x-webland-user", "tester".parse().unwrap());
-                headers.insert("x-webland-user-name", "Test%20User".parse().unwrap());
-            }
+        let claims = r#"{"u":"tester","n":"Test User","exp":4102444800,"sid":"s1"}"#;
+        let signed = crate::ticket::sign(claims, b"s3cret-token");
+        let forged = crate::ticket::sign(claims, b"another-key");
+        let with_ticket = |addr, ticket: &str| {
+            let mut request = browser(addr, None);
+            request
+                .headers_mut()
+                .insert("cookie", format!("ticket={ticket}").parse().unwrap());
             request
         };
-        for (token, cookie) in [(None, Some(session.as_str())), (Some("s3cret"), None)] {
-            assert!(
-                tokio_tungstenite::connect_async(with_token(proxy_addr, token, cookie))
-                    .await
-                    .is_err(),
-                "proxy listener let in token {token:?} cookie {cookie:?}"
-            );
-        }
         assert!(
-            tokio_tungstenite::connect_async(with_token(local_addr, Some("s3cret-token"), None))
+            tokio_tungstenite::connect_async(browser(proxy_addr, Some(&session)))
                 .await
                 .is_err(),
-            "the greeter's listener took the proxy's token"
+            "the proxy's listener took a session cookie"
         );
-        let (_socket, _) =
-            tokio_tungstenite::connect_async(with_token(proxy_addr, Some("s3cret-token"), None))
+        assert!(
+            tokio_tungstenite::connect_async(with_ticket(proxy_addr, &forged))
                 .await
-                .unwrap();
+                .is_err(),
+            "the proxy's listener took a cookie signed with another key"
+        );
+        assert!(
+            tokio_tungstenite::connect_async(with_ticket(local_addr, &signed))
+                .await
+                .is_err(),
+            "the greeter's listener took the proxy's cookie"
+        );
+        let (_socket, _) = tokio_tungstenite::connect_async(with_ticket(proxy_addr, &signed))
+            .await
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A socket request as the browser makes it, with the session cookie if given.
     fn browser(
         addr: std::net::SocketAddr,
         session: Option<&str>,

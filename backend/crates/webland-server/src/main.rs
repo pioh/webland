@@ -11,6 +11,7 @@
 //! (both or neither; see `auth`).
 
 mod audio;
+mod audit;
 mod auth;
 mod family;
 mod notify;
