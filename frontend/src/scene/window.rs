@@ -60,6 +60,9 @@ pub struct WindowState {
     /// off the surface that opened it until that surface goes or it is
     /// dismissed.
     pub parent: Option<Anchor>,
+    /// The window this one is a dialog of, which a page showing that window
+    /// alone shows it with.
+    pub transient_for: Option<u64>,
     /// Whether the shell draws this window's chrome. False for a client that
     /// drew its own titlebar, where a second one would sit directly above it.
     pub decorated: bool,

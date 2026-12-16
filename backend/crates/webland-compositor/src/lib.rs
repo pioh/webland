@@ -1829,6 +1829,35 @@ fn transient_parent(
     known.get(&parent.id()).map(|tracked| tracked.id)
 }
 
+/// Whether window `id` is a dialog of `of`, or a dialog of one of its dialogs:
+/// what a page showing `of` alone shows with it.
+fn dialog_of(
+    state: &Webland,
+    known: &HashMap<ObjectId, Tracked>,
+    id: SurfaceId,
+    of: SurfaceId,
+) -> bool {
+    let surface_for = |id| {
+        toplevel_for(state, known, id)
+            .map(|toplevel| toplevel.wl_surface().clone())
+            .or_else(|| x11_for_id(state, known, id)?.wl_surface())
+    };
+    let mut at = id;
+    // A cycle is the client's mistake, and must not hang the compositor.
+    for _ in 0..8 {
+        let Some(parent) =
+            surface_for(at).and_then(|surface| transient_parent(state, known, &surface))
+        else {
+            return false;
+        };
+        if parent == of {
+            return true;
+        }
+        at = parent;
+    }
+    false
+}
+
 /// Where an X menu hangs: an override-redirect window, which X places on the
 /// screen itself. Every X window sits at the origin (see `x11_rect`), so its
 /// position on the screen is its offset into the window it opened from: the
@@ -2488,7 +2517,10 @@ fn drain_client(
                 // where it was: see [`is_menu`]. A viewer showing one window
                 // moves the seat to that window and nowhere else: its page
                 // raises every window it hears of, and shows only the one.
-                let own = state.viewers.solo(viewer).is_none_or(|solo| solo == id);
+                let own = state
+                    .viewers
+                    .solo(viewer)
+                    .is_none_or(|solo| solo == id || dialog_of(state, known, id, solo));
                 if own && !object_for(known, id).is_some_and(|object| is_menu(state, &object)) {
                     state.viewers.focused(viewer, id);
                     // Someone else typing keeps the keyboard; this viewer's

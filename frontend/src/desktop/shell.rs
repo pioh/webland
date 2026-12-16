@@ -268,18 +268,27 @@ fn closed_words() -> (&'static str, &'static str) {
     }
 }
 
-/// Whether window `id` is `solo` or hangs off it, a menu of a menu of it, say.
-/// The chain is the compositor's to report, and a broken one ends the search.
+/// Whether window `id` is `solo` or hangs off it: a menu of a menu of it, say,
+/// or a dialog it opened ("Save as", a bookmark's editor) and that dialog's
+/// menus. The chain is the compositor's to report, and a broken one ends the
+/// search.
 fn shown_with(all: &[WindowState], id: u64, solo: u64) -> bool {
     let mut at = id;
     for _ in 0..16 {
         if at == solo {
             return true;
         }
-        let Some(parent) = all.iter().find(|w| w.id == at).and_then(|w| w.parent) else {
+        let Some(window) = all.iter().find(|w| w.id == at) else {
             return false;
         };
-        at = parent.parent.0;
+        let Some(parent) = window
+            .parent
+            .map(|anchor| anchor.parent.0)
+            .or(window.transient_for)
+        else {
+            return false;
+        };
+        at = parent;
     }
     false
 }

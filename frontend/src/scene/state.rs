@@ -576,6 +576,7 @@ impl Scene {
                 z: 0,
                 minimized: remembered.is_some_and(|placement| placement.minimized),
                 parent: created.parent,
+                transient_for: created.transient_for.map(|parent| parent.0),
                 decorated: created.decorated,
                 // Where the user is looking. Launching something from
                 // workspace 3 and having it open on 1 is the behaviour
