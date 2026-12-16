@@ -30,6 +30,9 @@ thread_local! {
 
 /// The xkb layout a key was typed in, when the key says: a letter key pressed
 /// without Ctrl, Alt or Meta, that produced one letter.
+const CYRILLIC: &str = "ru,us";
+const LATIN: &str = "latin";
+
 fn typed_in(event: &KeyboardEvent) -> Option<&'static str> {
     if event.ctrl_key() || event.alt_key() || event.meta_key() || !event.code().starts_with("Key") {
         return None;
@@ -41,9 +44,9 @@ fn typed_in(event: &KeyboardEvent) -> Option<&'static str> {
         return None;
     }
     if ('\u{0400}'..='\u{04ff}').contains(&letter) {
-        Some("ru,us")
+        Some(CYRILLIC)
     } else if letter.is_ascii_alphabetic() {
-        Some("us")
+        Some(LATIN)
     } else {
         None
     }
@@ -55,18 +58,20 @@ pub fn follow(transport: &WebSocketTransport, scene: &Scene, event: &KeyboardEve
     if press != Press::Down || !scene.settings.layout.with_untracked(String::is_empty) {
         return;
     }
-    let Some(layout) = typed_in(event) else {
-        return;
+    // Cyrillic switches to it; Latin only switches back from it, to the
+    // desktop's own layout, which is not necessarily `us`: a Latin letter on
+    // an AZERTY or Dvorak keyboard is no reason to make it a US one.
+    let layout = match typed_in(event) {
+        Some(CYRILLIC) if FOLLOWED.get().is_none() => CYRILLIC,
+        Some(LATIN) if FOLLOWED.get().is_some() => "",
+        _ => return,
     };
-    if FOLLOWED.get() == Some(layout) {
-        return;
-    }
     if let Ok(frame) = encode(&ClientMessage::SetKeymap {
         layout: layout.to_owned(),
         variant: String::new(),
     }) {
         transport.send(&frame);
-        FOLLOWED.set(Some(layout));
+        FOLLOWED.set((!layout.is_empty()).then_some(layout));
     }
 }
 

@@ -81,11 +81,18 @@ pub fn Desktop() -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     });
-    let closed = Memo::new(move |_| {
-        solo.is_some_and(|solo| {
-            windows.with(|all| !all.is_empty() && !all.iter().any(|w| w.id == solo))
+    // Closed once it is gone from a list it was in, or from one that has
+    // anything in it: an empty list is either the page before the desktop
+    // has said what it has, or the last window gone.
+    let solo_state = Memo::new(move |before: Option<&(bool, bool)>| {
+        let seen_before = before.is_some_and(|(seen, _)| *seen);
+        windows.with(|all| {
+            let here = solo.is_some_and(|solo| all.iter().any(|w| w.id == solo));
+            let seen = seen_before || here;
+            (seen, solo.is_some() && !here && (seen || !all.is_empty()))
         })
     });
+    let closed = Memo::new(move |_| solo_state.get().1);
     let desktop_ref: NodeRef<Main> = NodeRef::new();
     // Pointer and keyboard forwarding lives on the desktop element and routes by
     // event target, so a window that opens later needs no wiring of its own.

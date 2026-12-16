@@ -161,7 +161,15 @@ pub fn take_launched() -> bool {
 /// here if it is on this site, else the desktop.
 #[must_use]
 pub fn back_link() -> String {
-    let on_this_site = |path: &str| path.starts_with('/') && !path.starts_with("//");
+    // A browser reads `\` as `/` and drops tabs and newlines in an address, so
+    // `/\evil.example` is `//evil.example`, another site.
+    let on_this_site = |path: &str| {
+        path.starts_with('/')
+            && !path.starts_with("//")
+            && !path
+                .chars()
+                .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+    };
     if let Some(back) = page_parameter("back")
         .map(|back| js_sys::decode_uri_component(&back).map_or(back, String::from))
         .filter(|back| on_this_site(back))

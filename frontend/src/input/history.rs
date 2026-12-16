@@ -58,10 +58,19 @@ pub fn install(transport: &Rc<WebSocketTransport>) {
             }
             let url = web_sys::window().and_then(|w| w.location().href().ok());
             let url = url.as_deref();
-            let _ = history.replace_state_with_url(&JsValue::from_str(BEHIND), "", url);
-            let _ = history.push_state_with_url(&JsValue::from_str(HERE), "", url);
-            let _ = history.push_state_with_url(&JsValue::from_str(AHEAD), "", url);
-            let _ = history.back();
+            // All three or none: a history the browser would not let us
+            // write is left as it is, and back leaves the page as usual.
+            let written = history
+                .replace_state_with_url(&JsValue::from_str(BEHIND), "", url)
+                .and_then(|()| history.push_state_with_url(&JsValue::from_str(HERE), "", url))
+                .and_then(|()| history.push_state_with_url(&JsValue::from_str(AHEAD), "", url))
+                .and_then(|()| history.back());
+            if let Err(err) = written {
+                web_sys::console::warn_2(
+                    &JsValue::from_str("webland: history not taken over"),
+                    &err,
+                );
+            }
         }
     };
     for name in ["pointerdown", "keydown"] {
