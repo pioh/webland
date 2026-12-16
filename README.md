@@ -203,10 +203,11 @@ If windows are arriving without the zero-copy path, `cargo run --manifest-path b
 | `WEBLAND_BITRATE` | 8 Mbit/s | Ceiling for the encoder |
 | `WEBLAND_LAYOUT`, `WEBLAND_VARIANT` | host layout | Default xkb layout, until a browser picks its own in the settings |
 | `WEBLAND_AUTOSTART` | on | `0` keeps the session from starting the entries in `/etc/xdg/autostart` and `~/.config/autostart` |
+| `WEBLAND_PASSWORD_FILE` | none | Check the greeter's password against this file instead of PAM, for an account with no password; it must be the server user's and mode `0600` |
 
 ## Using it from another machine
 
-The greeter checks the password through PAM (the `login` service), and only for the user the server runs as. Every refused attempt takes 3 seconds, attempts are heard one at a time, and every third failure in a row locks the greeter: 30 seconds, then a minute, five, and fifteen. A login gets an `HttpOnly`, `SameSite=Strict` session cookie, so another website cannot drive your desktop through your browser. Sessions are kept in memory: restarting the server logs everyone out.
+The greeter checks the password through PAM (the `login` service), and only for the user the server runs as. An account with no password of its own, such as a service user in a container, can be given one in a file instead: point `WEBLAND_PASSWORD_FILE` at a file only that user can read (mode `0600`), and PAM is left out. Every refused attempt takes 3 seconds, attempts are heard one at a time, and every third failure in a row locks the greeter: 30 seconds, then a minute, five, and fifteen. A login gets an `HttpOnly`, `SameSite=Strict` session cookie, so another website cannot drive your desktop through your browser. Sessions are kept in memory: restarting the server logs everyone out.
 
 The traffic itself is plain HTTP, and `VideoDecoder` only exists in a secure context, so anywhere beyond localhost needs HTTPS in front. The page works out its socket address from wherever it is served, so any reverse proxy that forwards one port will do. On a tailnet:
 

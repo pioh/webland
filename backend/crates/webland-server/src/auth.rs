@@ -21,9 +21,18 @@
 //!
 //! Sessions live in memory. Restarting the server restarts the desktop, and
 //! logs everyone out with it.
+//!
+//! An account with no password (a service user in a container, say) cannot
+//! pass PAM. For it, `WEBLAND_PASSWORD_FILE` names a file whose contents are
+//! the password instead, and PAM is not asked at all. The file must belong to
+//! the server's user and be closed to everyone else (mode `0600` or tighter),
+//! or the server refuses to start; it is read again on every attempt, so
+//! changing it takes effect without a restart.
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +68,8 @@ const FORGET: Duration = Duration::from_secs(3600);
 #[derive(Debug)]
 pub struct Auth {
     user: String,
+    /// The password file standing in for PAM, if one is configured.
+    password_file: Option<PathBuf>,
     sessions: Mutex<HashSet<String>>,
     /// Held for the whole of an attempt, which is what makes them one at a time.
     strikes: tokio::sync::Mutex<Strikes>,
@@ -68,13 +79,22 @@ impl Auth {
     /// For the user this process runs as.
     ///
     /// # Errors
-    /// When that user has no name.
+    /// When that user has no name, or `WEBLAND_PASSWORD_FILE` names a file
+    /// that cannot be read, is empty, or is open to anyone else.
     pub fn new() -> std::io::Result<Self> {
         let user = users::get_current_username()
             .and_then(|name| name.into_string().ok())
             .ok_or_else(|| std::io::Error::other("the current user has no name"))?;
+        let password_file = std::env::var_os("WEBLAND_PASSWORD_FILE")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = &password_file {
+            read_password(path)?;
+            tracing::info!(file = %path.display(), "greeter: password file instead of PAM");
+        }
         Ok(Self {
             user,
+            password_file,
             sessions: Mutex::default(),
             strikes: tokio::sync::Mutex::default(),
         })
@@ -158,10 +178,14 @@ pub async fn login(
     if let Some(wait) = strikes.wait(started) {
         return locked(wait);
     }
+    let file = auth.password_file.clone();
     let passed = login.username == auth.user
-        && tokio::task::spawn_blocking(move || check(&login.username, &login.password))
-            .await
-            .unwrap_or(false);
+        && tokio::task::spawn_blocking(move || match file {
+            Some(path) => check_file(&path, &login.password),
+            None => check(&login.username, &login.password),
+        })
+        .await
+        .unwrap_or(false);
     if !passed {
         tokio::time::sleep_until((started + REFUSAL).into()).await;
         let now = Instant::now();
@@ -197,6 +221,40 @@ fn check(user: &str, password: &str) -> bool {
     };
     pam.get_handler().set_credentials(user, password);
     pam.authenticate().is_ok()
+}
+
+/// Whether the password matches the one in the file. Compared in constant
+/// time, though the fixed refusal delay already hides how far it got.
+fn check_file(path: &Path, password: &str) -> bool {
+    match read_password(path) {
+        Ok(expected) => {
+            let (a, b) = (expected.as_bytes(), password.as_bytes());
+            a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        }
+        Err(err) => {
+            tracing::error!(file = %path.display(), %err, "greeter: password file unusable");
+            false
+        }
+    }
+}
+
+/// The password in the file, without its trailing newline. Refused unless the
+/// file is ours and nobody else can read or write it.
+fn read_password(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != users::get_current_uid() || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(
+            "the password file must be ours and mode 0600 or tighter",
+        ));
+    }
+    let mut text = String::new();
+    (&file).take(4096).read_to_string(&mut text)?;
+    let password = text.trim_end_matches(['\n', '\r']).to_string();
+    if password.is_empty() {
+        return Err(std::io::Error::other("the password file is empty"));
+    }
+    Ok(password)
 }
 
 fn locked(wait: Duration) -> Response {
@@ -261,7 +319,7 @@ fn presented(request: &Request) -> Option<&str> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Strikes, same_origin};
+    use super::{Strikes, check_file, same_origin};
     use axum::http::HeaderMap;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -299,6 +357,23 @@ mod tests {
             ("origin", "null"),
             ("host", "127.0.0.1:9001"),
         ])));
+    }
+
+    #[test]
+    fn password_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("webland-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("password");
+        std::fs::write(&path, "hunter2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!check_file(&path, "hunter2"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_file(&path, "hunter2"));
+        assert!(!check_file(&path, "hunter2\n"));
+        assert!(!check_file(&path, "hunter"));
+        assert!(!check_file(&path, ""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every third failure locks, each lockout longer up to the cap, and a
