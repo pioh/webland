@@ -261,10 +261,7 @@ pub fn Desktop() -> impl IntoView {
 /// What a page for one window says once that window is gone, in the
 /// browser's language where there is a translation.
 fn closed_words() -> (&'static str, &'static str) {
-    let language = web_sys::window()
-        .and_then(|window| window.navigator().language())
-        .unwrap_or_default();
-    if language.starts_with("ru") {
+    if crate::scene::russian() {
         ("Окно закрыто.", "← Назад")
     } else {
         ("This window has been closed.", "← Back")

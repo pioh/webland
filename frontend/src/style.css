@@ -634,6 +634,10 @@ body {
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
+a.panel-btn {
+  text-decoration: none;
+}
+
 .panel-btn:hover {
   background: rgb(255 255 255 / 7%);
   color: #fff;

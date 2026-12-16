@@ -547,10 +547,18 @@ pub fn spawn_server(
                 let local = finish(local, state.clone());
                 let proxied = proxy.map(|(listener, proxy)| {
                     // The token is asked of everything here, the page too: a
-                    // layer, unlike a route layer, covers the fallback.
-                    let app = routes().fallback_service(site_service(site)).layer(
-                        axum::middleware::from_fn_with_state(proxy, crate::auth::require_proxy),
-                    );
+                    // layer, unlike a route layer, covers the fallback. Inside
+                    // it, the bare root may send people elsewhere first.
+                    let app = routes()
+                        .fallback_service(site_service(site))
+                        .layer(axum::middleware::from_fn_with_state(
+                            std::sync::Arc::new(home_url()),
+                            home,
+                        ))
+                        .layer(axum::middleware::from_fn_with_state(
+                            proxy,
+                            crate::auth::require_proxy,
+                        ));
                     (listener, finish(app, state))
                 });
 
@@ -567,6 +575,54 @@ pub fn spawn_server(
     if let Err(err) = spawned {
         tracing::error!(%err, "failed to spawn websocket thread");
     }
+}
+
+/// `WEBLAND_HOME_URL`: where the proxy's people land at the bare root, a page
+/// of the proxy's own, a list of windows say. Only a path on the same site is
+/// taken; anything else is reported and ignored.
+fn home_url() -> Option<axum::http::HeaderValue> {
+    let url = std::env::var("WEBLAND_HOME_URL")
+        .ok()
+        .filter(|url| !url.is_empty())?;
+    let value = (url.starts_with('/') && !url.starts_with("//"))
+        .then(|| axum::http::HeaderValue::from_str(&url).ok())
+        .flatten();
+    if value.is_some() {
+        tracing::info!(%url, "proxy: the bare root goes to the home page");
+    } else {
+        tracing::warn!(%url, "proxy: WEBLAND_HOME_URL is not a path on this site; ignored");
+    }
+    value
+}
+
+/// Middleware for the proxy's listener with a home page: `GET /` with no query
+/// goes there, while `/?desktop` and `/?window=<id>` stay the desktop's. The
+/// session check says there is a home, so the panel can offer the way back.
+async fn home(
+    State(home): State<std::sync::Arc<Option<axum::http::HeaderValue>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::response::IntoResponse as _;
+    let Some(home) = home.as_ref().clone() else {
+        return next.run(request).await;
+    };
+    let uri = request.uri();
+    if request.method() == axum::http::Method::GET && uri.path() == "/" && uri.query().is_none() {
+        return (
+            axum::http::StatusCode::FOUND,
+            [(axum::http::header::LOCATION, home)],
+        )
+            .into_response();
+    }
+    let session = uri.path() == "/api/session";
+    let mut response = next.run(request).await;
+    if session {
+        response
+            .headers_mut()
+            .insert("x-webland-home", axum::http::HeaderValue::from_static("/"));
+    }
+    response
 }
 
 /// The routes both listeners serve; each puts its own login in front.

@@ -18,7 +18,16 @@ pub fn Root() -> impl IntoView {
     spawn_local(async move {
         // Only a refusal means the greeter. A backend that is down is the
         // desktop's to report, and it reloads once the backend is back.
-        let status = fetch("/api/session", None).await.ok().map(|r| r.status());
+        let response = fetch("/api/session", None).await.ok();
+        // Behind a proxy with a home page, the panel offers the way there.
+        if response
+            .as_ref()
+            .and_then(|r| r.headers().get("x-webland-home").ok().flatten())
+            .is_some()
+        {
+            crate::scene::set_home();
+        }
+        let status = response.map(|r| r.status());
         logged_in.set(Some(status != Some(401)));
     });
     move || match logged_in.get() {

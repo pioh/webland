@@ -83,6 +83,31 @@ pub fn agent_viewer() -> bool {
     AGENT.with(|agent| *agent)
 }
 
+thread_local! {
+    /// Whether the server has a home page for this page to go back to.
+    static HOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The server said, with the session check, that its root is a home page (a
+/// list of windows, behind a proxy): the panel offers the way there.
+pub fn set_home() {
+    HOME.with(|home| home.set(true));
+}
+
+#[must_use]
+pub fn has_home() -> bool {
+    HOME.with(std::cell::Cell::get)
+}
+
+/// Whether the browser asks for Russian, for the few words the shell has in
+/// it.
+#[must_use]
+pub fn russian() -> bool {
+    web_sys::window()
+        .and_then(|window| window.navigator().language())
+        .is_some_and(|language| language.starts_with("ru"))
+}
+
 /// The page for one window, keeping what else this page said about itself
 /// (an agent stays an agent).
 #[must_use]

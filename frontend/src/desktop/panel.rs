@@ -90,6 +90,7 @@ pub fn Panel(
                 <i class="fa-solid fa-grip"></i>
             </button>
             <Launcher open=open scene=scene transport=transport />
+            <HomeButton />
             <div class="workspaces">
                 <For each=move || 0..WORKSPACES key=|n| *n let:n>
                     <button
@@ -134,6 +135,25 @@ pub fn Panel(
             </button>
         </footer>
     }
+}
+
+/// The way back to the server's home page, a list of windows behind a proxy,
+/// where the server has one.
+#[component]
+fn HomeButton() -> impl IntoView {
+    crate::scene::has_home().then(|| {
+        let label = if crate::scene::russian() {
+            "Все окна"
+        } else {
+            "All windows"
+        };
+        view! {
+            <a class="panel-btn panel-home" href="/" title=label aria-label=label>
+                <i class="fa-solid fa-table-cells-large"></i>
+                {label}
+            </a>
+        }
+    })
 }
 
 /// The desktop's usable height is the panel's, so what is maximized or snapped
