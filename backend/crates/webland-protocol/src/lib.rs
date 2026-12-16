@@ -81,6 +81,17 @@ pub fn inflate(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
         .map_err(|err| WireError::Decode(format!("inflate: {err:?}")))
 }
 
+/// [`inflate`], refusing to produce more than `max` bytes: for data from the
+/// other end, which a few kilobytes of deflate can make gigabytes of.
+///
+/// # Errors
+/// Returns [`WireError::Decode`] if `bytes` is not a valid zlib stream or
+/// inflates to more than `max`.
+pub fn inflate_limited(bytes: &[u8], max: usize) -> Result<Vec<u8>, WireError> {
+    miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, max)
+        .map_err(|err| WireError::Decode(format!("inflate: {err:?}")))
+}
+
 /// How a surface frame's pixels are encoded in [`SurfaceFrame::payload`].
 ///
 /// A terminal is just a highly compressible video: every surface travels this

@@ -1150,6 +1150,10 @@ fn inject_input(
             state: press,
         } => {
             // The browser sends evdev codes; xkb keycodes are evdev + 8.
+            // Past `KEY_MAX` is no key, and evdev + 8 could not be one either.
+            if keycode > KEY_MAX {
+                return;
+            }
             let code: Keycode = (keycode + 8).into();
             // Only when it actually changes. xkb refcounts a modifier's press,
             // so a second `Down` for a key already held leaves the modifier set
@@ -2530,7 +2534,12 @@ fn drain_client(
     let mut launching = Vec::new();
     let mut running = Vec::new();
     let mut opening = Vec::new();
-    while let Some(incoming) = poll() {
+    // A bounded share of each pass: a page sending as fast as it can must not
+    // hold the loop and starve the clients and everyone else's frames.
+    for _ in 0..MAX_DRAINED {
+        let Some(incoming) = poll() else {
+            break;
+        };
         let (viewer, message) = match incoming {
             FromViewer::Message(viewer, message) => (viewer, message),
             FromViewer::Joined {
@@ -2622,10 +2631,19 @@ fn drain_client(
                 width,
                 height,
                 pixels,
-            } => match webland_protocol::inflate(&pixels) {
-                Ok(rgba) => state.screencopy.fulfill(width, height, &rgba),
-                Err(err) => tracing::warn!(%err, "unreadable screenshot"),
-            },
+            } => {
+                // No more than the picture it says it is, and no picture
+                // bigger than an 8K screen.
+                let size = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .filter(|&size| size <= MAX_SCREENSHOT);
+                match size.map(|size| webland_protocol::inflate_limited(&pixels, size)) {
+                    Some(Ok(rgba)) => state.screencopy.fulfill(width, height, &rgba),
+                    Some(Err(err)) => tracing::warn!(%err, "unreadable screenshot"),
+                    None => tracing::warn!(width, height, "screenshot too big"),
+                }
+            }
             // One showing a single window closes that one or nothing.
             ClientMessage::CloseSurface { id } => {
                 if state.viewers.solo(viewer).is_none_or(|solo| solo == id) {
@@ -2638,6 +2656,10 @@ fn drain_client(
             // [`use_keymap`]): two people on different keyboards each type in
             // their own layout, not in whichever one was picked last.
             ClientMessage::SetKeymap { layout, variant } => {
+                if !xkb_name(&layout) || !xkb_name(&variant) {
+                    tracing::warn!(viewer, "a keyboard layout that is not one ignored");
+                    continue;
+                }
                 let keymap = if layout.is_empty() {
                     default_layout()
                 } else {
@@ -2719,6 +2741,8 @@ fn drain_client(
     if let Some((viewer, keys)) = state.keys.due(std::time::Instant::now()) {
         events.splice(0..0, keys.into_iter().map(|key| (viewer, key, true)));
     }
+    // And before those, the keys of whoever had the keyboard last.
+    events.splice(0..0, released_keys(state));
     if events.is_empty() {
         return;
     }
@@ -2733,8 +2757,8 @@ fn drain_client(
         }
     }
     let mut taken_over = None;
-    let mut events = events.into_iter();
-    while let Some((viewer, event, admitted)) = events.next() {
+    let mut events: std::collections::VecDeque<_> = events.into();
+    while let Some((viewer, event, admitted)) = events.pop_front() {
         // X hands a click to whichever X window is on top at that point, and it
         // reads input it already has before the restack the raise asked for:
         // the click that came with a pointer onto another X window went to the
@@ -2747,7 +2771,7 @@ fn drain_client(
             state.held_input.push((viewer, event));
             state
                 .held_input
-                .extend(events.map(|(viewer, event, _)| (viewer, event)));
+                .extend(events.drain(..).map(|(viewer, event, _)| (viewer, event)));
             break;
         }
         // One person types at a time, in turns: see [`keys`].
@@ -2760,6 +2784,15 @@ fn drain_client(
                 std::time::Instant::now(),
             )
         {
+            continue;
+        }
+        // The keyboard moved on from someone with keys down: those go up first.
+        let released = released_keys(state);
+        if !released.is_empty() {
+            events.push_front((viewer, event, true));
+            for release in released.into_iter().rev() {
+                events.push_front(release);
+            }
             continue;
         }
         // A press or a key is someone working, not watching: the desktop may
@@ -2831,6 +2864,43 @@ fn drain_client(
         }
         apply_sizes(state, known, sizes);
     }
+}
+
+/// How many messages from the browsers one pass of the loop takes in; the
+/// rest wait for the next.
+const MAX_DRAINED: usize = 1024;
+
+/// The largest screenshot a browser may send, in bytes of RGBA: an 8K screen.
+const MAX_SCREENSHOT: usize = 7680 * 4320 * 4;
+
+/// The last evdev key code (`KEY_MAX` in `linux/input-event-codes.h`).
+const KEY_MAX: u32 = 0x2ff;
+
+/// Whether a browser's xkb layout or variant name is one xkb could have:
+/// a short list of names. xkbcommon hands the names to C as strings and
+/// panics on one with a NUL in it, which would take the compositor down.
+fn xkb_name(name: &str) -> bool {
+    name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b',' | b'(' | b')' | b'+' | b':')
+        })
+}
+
+/// Releases for the keys the lease took from whoever had them down, as input
+/// already let through.
+fn released_keys(state: &mut Webland) -> Vec<(Viewer, InputEvent, bool)> {
+    state
+        .keys
+        .released()
+        .into_iter()
+        .map(|keycode| {
+            let release = InputEvent::Key {
+                keycode,
+                state: Press::Up,
+            };
+            (0, release, true)
+        })
+        .collect()
 }
 
 /// Draw at the pace of the fastest screen watching ([`viewers::Viewers::refresh`]),
@@ -4165,6 +4235,16 @@ mod tests {
         pointer_surface, refit,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_names_xkb_could_have_are_taken() {
+        assert!(super::xkb_name("ru,us"));
+        assert!(super::xkb_name("de(nodeadkeys)"));
+        assert!(super::xkb_name(""));
+        assert!(!super::xkb_name("us\0"));
+        assert!(!super::xkb_name("us;rm"));
+        assert!(!super::xkb_name(&"a".repeat(129)));
+    }
     use webland_core::{Point, Rect, Size, SurfaceId};
     use webland_protocol::{InputEvent, Press};
 

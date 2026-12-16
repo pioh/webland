@@ -227,6 +227,38 @@ async fn ws_handler(
         })
 }
 
+/// What one page may send in a second. A page sends input, acks and the odd
+/// screenshot, far below either; past them it is not a page, and the queues
+/// between here and the compositor have no bound of their own.
+const MAX_MESSAGES_PER_SECOND: u32 = 4000;
+const MAX_BYTES_PER_SECOND: usize = 128 << 20;
+
+#[derive(Default)]
+struct Budget {
+    since: Option<std::time::Instant>,
+    messages: u32,
+    bytes: usize,
+}
+
+impl Budget {
+    /// Count one message of `bytes`; false once the second's budget is gone.
+    fn spend(&mut self, bytes: usize) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .since
+            .is_none_or(|since| now.duration_since(since) >= std::time::Duration::from_secs(1))
+        {
+            *self = Self {
+                since: Some(now),
+                ..Self::default()
+            };
+        }
+        self.messages += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.messages <= MAX_MESSAGES_PER_SECOND && self.bytes <= MAX_BYTES_PER_SECOND
+    }
+}
+
 async fn handle_ws(
     socket: WebSocket,
     peer: SocketAddr,
@@ -271,7 +303,19 @@ async fn handle_ws(
     });
 
     tokio::spawn(async move {
+        let mut budget = Budget::default();
         while let Some(Ok(frame)) = reader.next().await {
+            let size = match &frame {
+                AxumWsMessage::Text(text) => text.len(),
+                AxumWsMessage::Binary(bytes)
+                | AxumWsMessage::Ping(bytes)
+                | AxumWsMessage::Pong(bytes) => bytes.len(),
+                AxumWsMessage::Close(_) => 0,
+            };
+            if !budget.spend(size) {
+                tracing::warn!(%peer, "browser sent more than any page does; dropping it");
+                break;
+            }
             if let AxumWsMessage::Binary(bytes) = frame {
                 match decode::<ClientMessage>(bytes.as_ref()) {
                     Ok(message) => {

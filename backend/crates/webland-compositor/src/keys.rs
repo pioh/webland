@@ -33,6 +33,10 @@ pub(crate) struct KeyLease {
     holder: Option<Holder>,
     /// Viewers waiting, in the order they started to.
     queues: Vec<Waiting>,
+    /// Keys a holder had down when the keyboard left them: their page went,
+    /// or someone else took over. Nobody will send their releases now, and a
+    /// key left down in the shared seat goes on modifying everyone's typing.
+    released: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -160,9 +164,15 @@ impl KeyLease {
             .holder
             .as_ref()
             .is_some_and(|holder| holder.viewer == viewer)
+            && let Some(holder) = self.holder.take()
         {
-            self.holder = None;
+            self.released.extend(holder.down);
         }
+    }
+
+    /// Keys to release in the seat: see `released`.
+    pub(crate) fn released(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.released)
     }
 
     fn hold(&mut self, viewer: Viewer, agent: bool, now: Instant) -> &mut Holder {
@@ -170,8 +180,9 @@ impl KeyLease {
             .holder
             .as_ref()
             .is_some_and(|holder| holder.viewer != viewer)
+            && let Some(holder) = self.holder.take()
         {
-            self.holder = None;
+            self.released.extend(holder.down);
         }
         self.holder.get_or_insert_with(|| Holder {
             viewer,
@@ -185,6 +196,24 @@ impl KeyLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_left_down_are_released_when_the_keyboard_moves_on() {
+        let mut lease = KeyLease::default();
+        let t = Instant::now();
+        // An agent holds shift down, and a person takes the keyboard.
+        assert!(lease.key(1, true, &key(42, Press::Down), t));
+        assert!(lease.key(2, false, &key(30, Press::Down), t));
+        assert_eq!(lease.released(), vec![42]);
+        assert_eq!(lease.released(), Vec::<u32>::new());
+        // The person's page goes with a key still down, and the keys another
+        // page has waiting go with that page.
+        assert!(!lease.key(3, false, &key(31, Press::Down), t));
+        lease.left(2);
+        assert_eq!(lease.released(), vec![30]);
+        lease.left(3);
+        assert_eq!(lease.due(t + LEASE), None);
+    }
 
     fn key(keycode: u32, state: Press) -> InputEvent {
         InputEvent::Key { keycode, state }

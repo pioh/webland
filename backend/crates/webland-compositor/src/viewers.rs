@@ -45,6 +45,11 @@ pub type Viewer = u64;
 /// takes the desktop's size over.
 pub(crate) const IDLE: Duration = Duration::from_secs(600);
 
+/// How many windows' sizes and visibility one viewer's word is kept for. The
+/// ids come from the page, so without a bound a page could grow these for
+/// ever; a desktop has nowhere near this many windows.
+const MAX_REMEMBERED: usize = 256;
+
 /// What the transport hands the compositor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromViewer {
@@ -249,6 +254,9 @@ impl Viewers {
             ClientMessage::SetMaximized { id, .. } | ClientMessage::SetSize { id, .. } => {
                 seen.windows.retain(|(window, _)| window != id);
                 seen.windows.push((*id, message.clone()));
+                if seen.windows.len() > MAX_REMEMBERED {
+                    seen.windows.remove(0);
+                }
                 if solo.is_some() {
                     return owner == Some(viewer);
                 }
@@ -285,6 +293,9 @@ impl Viewers {
         hidden.retain(|window| *window != id);
         if !visible {
             hidden.push(id);
+            if hidden.len() > MAX_REMEMBERED {
+                hidden.remove(0);
+            }
         }
     }
 
