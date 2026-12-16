@@ -22,6 +22,17 @@
 //! Sessions live in memory. Restarting the server restarts the desktop, and
 //! logs everyone out with it.
 //!
+//! Behind a reverse proxy that logs people in itself, the greeter is the wrong
+//! door: the proxy knows who someone is, and the desktop's password is not
+//! theirs to have. `WEBLAND_PROXY_WS` opens a second listener for the proxy
+//! alone, and on it every request, the page included, has to carry the token
+//! from `WEBLAND_PROXY_TOKEN_FILE` in `X-Webland-Proxy-Token`; the proxy says
+//! who is asking in `X-Webland-User` and `X-Webland-User-Name`, and is only
+//! believed with the token. That listener has no greeter and no cookies, and
+//! the token means nothing on the greeter's, so whoever can reach one cannot
+//! use the other's way in: nothing that reaches the proxy's port can guess the
+//! password or lock its owner out with wrong ones.
+//!
 //! An account with no password (a service user in a container, say) cannot
 //! pass PAM. For it, `WEBLAND_PASSWORD_FILE` names a file whose contents are
 //! the password instead, and PAM is not asked at all. The file must belong to
@@ -63,6 +74,54 @@ const LOCKOUTS: [u64; 4] = [30, 60, 300, 900];
 
 /// Failures further apart than this start the count over.
 const FORGET: Duration = Duration::from_secs(3600);
+
+/// Who is at the other end of a request, as the server was told.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    /// A short, stable name: the proxy's for its users, `local` for a greeter
+    /// login.
+    pub key: String,
+    /// What to call them.
+    pub name: String,
+}
+
+/// The header carrying the proxy's token.
+pub const PROXY_TOKEN: &str = "x-webland-proxy-token";
+/// The proxy's name for who is asking.
+pub const PROXY_USER: &str = "x-webland-user";
+/// Their full name, percent-encoded.
+pub const PROXY_USER_NAME: &str = "x-webland-user-name";
+
+/// The reverse proxy allowed in by token: see the module documentation.
+#[derive(Debug)]
+pub struct Proxy {
+    token_file: PathBuf,
+}
+
+impl Proxy {
+    /// From `WEBLAND_PROXY_TOKEN_FILE`, or `None` when that is not set.
+    ///
+    /// # Errors
+    /// When the file cannot be read, is empty, or is open to anyone else: the
+    /// same rules as the password file's.
+    pub fn from_env() -> std::io::Result<Option<Self>> {
+        let Some(path) = std::env::var_os("WEBLAND_PROXY_TOKEN_FILE").filter(|p| !p.is_empty())
+        else {
+            return Ok(None);
+        };
+        Self::new(PathBuf::from(path)).map(Some)
+    }
+
+    /// For the token in this file.
+    ///
+    /// # Errors
+    /// As [`Proxy::from_env`].
+    pub fn new(token_file: PathBuf) -> std::io::Result<Self> {
+        read_password(&token_file)?;
+        tracing::info!(file = %token_file.display(), "proxy: token file");
+        Ok(Self { token_file })
+    }
+}
 
 /// The desktop's user, its sessions, and the record of failed logins.
 #[derive(Debug)]
@@ -267,12 +326,100 @@ fn locked(wait: Duration) -> Response {
 }
 
 /// Middleware: pass the request on if it carries a session, refuse it if not.
-pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
+pub async fn require(State(auth): State<Arc<Auth>>, mut request: Request, next: Next) -> Response {
     if presented(&request).is_some_and(|id| auth.knows(id)) {
+        request.extensions_mut().insert(Identity {
+            key: String::from("local"),
+            name: String::from("local"),
+        });
         next.run(request).await
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
+}
+
+/// Middleware for the proxy's listener: pass on only a request carrying the
+/// proxy's token, with the identity the proxy vouches for. A wrong token waits
+/// as long as a wrong password does.
+pub async fn require_proxy(
+    State(proxy): State<Arc<Proxy>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get(PROXY_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let file = proxy.token_file.clone();
+    let passed = match token {
+        Some(token) => tokio::task::spawn_blocking(move || check_file(&file, &token))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    if !passed {
+        tracing::warn!(path = %request.uri().path(), "proxy: request without the token refused");
+        tokio::time::sleep(REFUSAL).await;
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let identity = proxied_identity(request.headers());
+    request.extensions_mut().insert(identity);
+    next.run(request).await
+}
+
+/// Who the proxy says is asking. The key is kept to characters a log line and
+/// a file name can carry; the name is decoded and kept printable.
+fn proxied_identity(headers: &HeaderMap) -> Identity {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    };
+    let key: String = header(PROXY_USER)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    let key = if key.is_empty() {
+        String::from("proxy")
+    } else {
+        key
+    };
+    let name: String = percent_decode(header(PROXY_USER_NAME))
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let name = name.trim().to_owned();
+    Identity {
+        name: if name.is_empty() { key.clone() } else { name },
+        key,
+    }
+}
+
+/// `%XX` escapes undone, as `encodeURIComponent` made them; anything that is
+/// not a valid escape is kept as it is.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex(hi), hex(lo))
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Middleware: refuse a request made by a page on another origin.
@@ -319,7 +466,7 @@ fn presented(request: &Request) -> Option<&str> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Strikes, check_file, same_origin};
+    use super::{Strikes, check_file, percent_decode, proxied_identity, same_origin};
     use axum::http::HeaderMap;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -357,6 +504,26 @@ mod tests {
             ("origin", "null"),
             ("host", "127.0.0.1:9001"),
         ])));
+    }
+
+    #[test]
+    fn the_proxy_names_who_is_asking() {
+        let identity = proxied_identity(&headers(&[
+            ("x-webland-user", "zoe.n"),
+            ("x-webland-user-name", "Zo%C3%AB%20%C3%91%C3%BA%C3%B1ez"),
+        ]));
+        assert_eq!(identity.key, "zoe.n");
+        assert_eq!(identity.name, "Zoë Ñúñez");
+        // What cannot be a name in a log line is dropped, not trusted.
+        let identity = proxied_identity(&headers(&[
+            ("x-webland-user", "a b/../c\\d"),
+            ("x-webland-user-name", "%0Aevil%0D"),
+        ]));
+        assert_eq!(identity.key, "ab..cd");
+        assert_eq!(identity.name, "evil");
+        assert_eq!(proxied_identity(&headers(&[])).key, "proxy");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
     }
 
     #[test]

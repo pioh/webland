@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRef, State};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
@@ -25,6 +25,7 @@ use webland_compositor::FromViewer;
 use webland_protocol::{ClientMessage, ServerMessage, decode, encode};
 
 use crate::audio;
+use crate::auth::Identity;
 use crate::notify::Notifications;
 use crate::tray::Tray;
 
@@ -147,6 +148,7 @@ impl FromRef<AppState> for FrameSink {
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(identity): Extension<Identity>,
     State(state): State<AppState>,
 ) -> Response {
     // Room for a screenshot: a 4K desktop is 33 MB of RGBA before deflate, and
@@ -157,6 +159,7 @@ async fn ws_handler(
             handle_ws(
                 socket,
                 peer,
+                identity,
                 state.sink,
                 state.client,
                 state.tray,
@@ -168,6 +171,7 @@ async fn ws_handler(
 async fn handle_ws(
     socket: WebSocket,
     peer: SocketAddr,
+    identity: Identity,
     sink: FrameSink,
     client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
@@ -227,7 +231,16 @@ async fn handle_ws(
         incoming: in_rx,
     };
 
-    serve_connection(connection, peer, sink, client_tx, tray, notifications).await;
+    serve_connection(
+        connection,
+        peer,
+        identity,
+        sink,
+        client_tx,
+        tray,
+        notifications,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -284,6 +297,7 @@ async fn upgrade(
 async fn serve_connection(
     mut connection: Connection,
     peer: SocketAddr,
+    identity: Identity,
     sink: FrameSink,
     client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
@@ -293,7 +307,7 @@ async fn serve_connection(
     // size the desktop and send each one's keys where that one clicked.
     static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(%peer, viewer, "viewer");
+    tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, "viewer");
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
     // at the end of this task.
@@ -407,7 +421,7 @@ async fn serve_connection(
     }
     pump.abort();
     let _ = client_tx.send(FromViewer::Left(viewer));
-    tracing::info!(%peer, viewer, "browser disconnected");
+    tracing::info!(%peer, viewer, user = %identity.key, "browser disconnected");
 }
 
 /// Run a WebSocket and HTTP API server on a background thread.
@@ -420,8 +434,13 @@ async fn serve_connection(
 ///
 /// With `site`, the built frontend is served from it too, to anyone: the page
 /// has to load for the greeter to be shown, and holds nothing of the desktop.
+///
+/// With `proxy`, a second listener serves the same desktop to a reverse proxy
+/// that has logged its users in: there, every request needs the proxy's
+/// token, the page included, and there is no greeter (see [`crate::auth`]).
 pub fn spawn_server(
     listener: std::net::TcpListener,
+    proxy: Option<(std::net::TcpListener, std::sync::Arc<crate::auth::Proxy>)>,
     sink: FrameSink,
     client: mpsc::UnboundedSender<FromViewer>,
     bus: Option<String>,
@@ -449,23 +468,6 @@ pub fn spawn_server(
                 let tray = Tray::start(sink.clone(), bus.as_deref()).await;
                 let notifications = Notifications::start(sink.clone(), bus.as_deref()).await;
 
-                // Bound by the caller, before this thread exists: a port that
-                // cannot be had is the caller's error to report, and a browser
-                // that connects early is queued rather than refused.
-                let listener = match listener
-                    .set_nonblocking(true)
-                    .and_then(|()| TcpListener::from_std(listener))
-                {
-                    Ok(listener) => listener,
-                    Err(err) => {
-                        tracing::error!(%err, "failed to adopt websocket listener");
-                        return;
-                    }
-                };
-                if let Ok(addr) = listener.local_addr() {
-                    tracing::info!(%addr, "websocket transport listening");
-                }
-
                 let state = AppState {
                     sink: sink.clone(),
                     client: client.clone(),
@@ -473,31 +475,7 @@ pub fn spawn_server(
                     notifications,
                 };
 
-                let app = Router::new()
-                    .route("/ws", get(ws_handler))
-                    .route(
-                        "/api/wallpaper",
-                        get(crate::wallpaper::get_wallpaper)
-                            .post(crate::wallpaper::post_wallpaper)
-                            .delete(crate::wallpaper::delete_wallpaper),
-                    )
-                    .route("/api/browse", get(crate::wallpaper::browse))
-                    .route(
-                        "/api/wallpaper/path",
-                        axum::routing::post(crate::wallpaper::post_wallpaper_path),
-                    )
-                    .route(
-                        "/wallpaper",
-                        get(crate::wallpaper::get_wallpaper)
-                            .post(crate::wallpaper::post_wallpaper)
-                            .delete(crate::wallpaper::delete_wallpaper),
-                    )
-                    // Answers only whether the browser is logged in, which
-                    // the session check above it has already decided.
-                    .route(
-                        "/api/session",
-                        get(|| async { axum::http::StatusCode::NO_CONTENT }),
-                    )
+                let local = routes()
                     // Everything above needs a session; the login is how to
                     // get one.
                     .route_layer(axum::middleware::from_fn_with_state(
@@ -509,34 +487,105 @@ pub fn spawn_server(
                         axum::routing::post(crate::auth::login).with_state(auth),
                     )
                     // Not a route, so the session check above never sees it.
-                    .fallback_service(site.map_or_else(
-                        || axum::routing::any(|| async { axum::http::StatusCode::NOT_FOUND }),
-                        |site| {
-                            axum::routing::get_service(tower_http::services::ServeDir::new(site))
-                        },
-                    ))
-                    .layer(DefaultBodyLimit::max(30 * 1024 * 1024))
-                    // Outermost, so no other page's request reaches anything.
-                    .layer(axum::middleware::from_fn(crate::auth::same_origin_only))
-                    .with_state(state);
-
-                let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-                // Frames and acks are small writes in a ping-pong: with Nagle on,
-                // each one waits out the peer's 40ms delayed ack, which alone
-                // held the stream to 24 frames a second.
-                let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
-                    if let Err(err) = tcp.set_nodelay(true) {
-                        tracing::warn!(%err, "could not set TCP_NODELAY");
-                    }
+                    .fallback_service(site_service(site.clone()));
+                let local = finish(local, state.clone());
+                let proxied = proxy.map(|(listener, proxy)| {
+                    // The token is asked of everything here, the page too: a
+                    // layer, unlike a route layer, covers the fallback.
+                    let app = routes().fallback_service(site_service(site)).layer(
+                        axum::middleware::from_fn_with_state(proxy, crate::auth::require_proxy),
+                    );
+                    (listener, finish(app, state))
                 });
-                if let Err(err) = axum::serve(listener, make_service).await {
-                    tracing::error!(%err, "server error");
+
+                let local = serve(listener, local, "websocket transport listening");
+                match proxied {
+                    Some((listener, app)) => {
+                        tokio::join!(local, serve(listener, app, "proxy listening"));
+                    }
+                    None => local.await,
                 }
             });
         });
 
     if let Err(err) = spawned {
         tracing::error!(%err, "failed to spawn websocket thread");
+    }
+}
+
+/// The routes both listeners serve; each puts its own login in front.
+fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route(
+            "/api/wallpaper",
+            get(crate::wallpaper::get_wallpaper)
+                .post(crate::wallpaper::post_wallpaper)
+                .delete(crate::wallpaper::delete_wallpaper),
+        )
+        .route("/api/browse", get(crate::wallpaper::browse))
+        .route(
+            "/api/wallpaper/path",
+            axum::routing::post(crate::wallpaper::post_wallpaper_path),
+        )
+        .route(
+            "/wallpaper",
+            get(crate::wallpaper::get_wallpaper)
+                .post(crate::wallpaper::post_wallpaper)
+                .delete(crate::wallpaper::delete_wallpaper),
+        )
+        // Answers only whether the browser is logged in, which the login in
+        // front of it has already decided.
+        .route(
+            "/api/session",
+            get(|| async { axum::http::StatusCode::NO_CONTENT }),
+        )
+}
+
+/// The built frontend, or nothing where there is none to serve.
+fn site_service(site: Option<std::path::PathBuf>) -> axum::routing::MethodRouter {
+    site.map_or_else(
+        || axum::routing::any(|| async { axum::http::StatusCode::NOT_FOUND }),
+        |site| axum::routing::get_service(tower_http::services::ServeDir::new(site)),
+    )
+}
+
+/// What every listener puts around its routes.
+fn finish(app: Router<AppState>, state: AppState) -> Router {
+    app.layer(DefaultBodyLimit::max(30 * 1024 * 1024))
+        // Outermost, so no other page's request reaches anything.
+        .layer(axum::middleware::from_fn(crate::auth::same_origin_only))
+        .with_state(state)
+}
+
+/// Serve `app` on a listener bound by the caller, before this thread existed:
+/// a port that cannot be had is the caller's error to report, and a browser
+/// that connects early is queued rather than refused.
+async fn serve(listener: std::net::TcpListener, app: Router, what: &'static str) {
+    let listener = match listener
+        .set_nonblocking(true)
+        .and_then(|()| TcpListener::from_std(listener))
+    {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(%err, "failed to adopt a listener");
+            return;
+        }
+    };
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(%addr, "{what}");
+    }
+    let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    // Frames and acks are small writes in a ping-pong: with Nagle on, each one
+    // waits out the peer's 40ms delayed ack, which alone held the stream to 24
+    // frames a second.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        if let Err(err) = tcp.set_nodelay(true) {
+            tracing::warn!(%err, "could not set TCP_NODELAY");
+        }
+    });
+    if let Err(err) = axum::serve(listener, make_service).await {
+        tracing::error!(%err, "server error");
     }
 }
 
@@ -582,6 +631,10 @@ mod tests {
         tokio::spawn(super::serve_connection(
             Connection { outgoing, incoming },
             "127.0.0.1:1".parse().unwrap(),
+            crate::auth::Identity {
+                key: String::from("test"),
+                name: String::from("test"),
+            },
             sink.clone(),
             client_tx,
             None,
@@ -670,7 +723,15 @@ mod tests {
         let session = auth.open().unwrap();
         // No bus: this test is about the socket, and a tray would only put a
         // watcher on somebody else's session.
-        spawn_server(listener, FrameSink::new(), client_tx, None, auth, None);
+        spawn_server(
+            listener,
+            None,
+            FrameSink::new(),
+            client_tx,
+            None,
+            auth,
+            None,
+        );
 
         let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
 
@@ -695,7 +756,15 @@ mod tests {
         let (client_tx, _client_rx) = mpsc::unbounded_channel();
         let auth = std::sync::Arc::new(crate::auth::Auth::new().unwrap());
         let session = auth.open().unwrap();
-        spawn_server(listener, FrameSink::new(), client_tx, None, auth, None);
+        spawn_server(
+            listener,
+            None,
+            FrameSink::new(),
+            client_tx,
+            None,
+            auth,
+            None,
+        );
 
         let shorter = &session[1..];
         let longer = format!("{session}0");
@@ -715,6 +784,67 @@ mod tests {
     }
 
     /// A socket request as the browser makes it, with the session cookie if given.
+    /// The proxy's listener lets in only what carries its token, whatever
+    /// session cookie comes with it, and the token opens nothing on the
+    /// greeter's listener.
+    #[tokio::test]
+    async fn the_proxy_listener_takes_its_token_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("webland-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, "s3cret-token\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let proxy = std::sync::Arc::new(crate::auth::Proxy::new(file).unwrap());
+
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let proxied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxied.local_addr().unwrap();
+        let (client_tx, _client_rx) = mpsc::unbounded_channel();
+        let auth = std::sync::Arc::new(crate::auth::Auth::new().unwrap());
+        let session = auth.open().unwrap();
+        spawn_server(
+            local,
+            Some((proxied, proxy)),
+            FrameSink::new(),
+            client_tx,
+            None,
+            auth,
+            None,
+        );
+
+        let with_token = |addr, token: Option<&str>, cookie: Option<&str>| {
+            let mut request = browser(addr, cookie);
+            if let Some(token) = token {
+                let headers = request.headers_mut();
+                headers.insert("x-webland-proxy-token", token.parse().unwrap());
+                headers.insert("x-webland-user", "tester".parse().unwrap());
+                headers.insert("x-webland-user-name", "Test%20User".parse().unwrap());
+            }
+            request
+        };
+        for (token, cookie) in [(None, Some(session.as_str())), (Some("s3cret"), None)] {
+            assert!(
+                tokio_tungstenite::connect_async(with_token(proxy_addr, token, cookie))
+                    .await
+                    .is_err(),
+                "proxy listener let in token {token:?} cookie {cookie:?}"
+            );
+        }
+        assert!(
+            tokio_tungstenite::connect_async(with_token(local_addr, Some("s3cret-token"), None))
+                .await
+                .is_err(),
+            "the greeter's listener took the proxy's token"
+        );
+        let (_socket, _) =
+            tokio_tungstenite::connect_async(with_token(proxy_addr, Some("s3cret-token"), None))
+                .await
+                .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn browser(
         addr: std::net::SocketAddr,
         session: Option<&str>,
