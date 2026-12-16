@@ -20,8 +20,8 @@ mod window;
 
 pub use geometry::{
     ActiveResize, Grab, MIN_SURFACE, ResizeDirection, SnapZone, agent_viewer, back_link,
-    client_size, coord, desktop_bounds, drag_origin, element_at, go_to_window, has_home,
-    maximized_size, note_launch, pixel_ratio, pixels, russian, set_home, solo_window,
+    client_size, coord, desktop_bounds, drag_origin, element_at, frame_size, go_to_window,
+    has_home, maximized_size, note_launch, pixel_ratio, pixels, russian, set_home, solo_window,
     take_launched, whole_blocks, workspace_at,
 };
 pub use settings::{Bindings, Settings};
