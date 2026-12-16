@@ -50,6 +50,7 @@ pub mod apps;
 mod clipboard;
 mod cursors;
 pub mod encode;
+mod keys;
 mod screencopy;
 pub mod spawn;
 mod viewers;
@@ -241,6 +242,8 @@ pub struct Webland {
     /// Who is watching, which of them sizes the desktop, and where each one
     /// last put the keyboard.
     viewers: viewers::Viewers,
+    /// Who has the keyboard while more than one person types: see [`keys`].
+    keys: keys::KeyLease,
     /// The layout and variant the seat's keymap was built from: see
     /// [`use_keymap`].
     keymap: (String, String),
@@ -2417,6 +2420,7 @@ fn drain_client(
                 continue;
             }
             FromViewer::Left(viewer) => {
+                state.keys.left(viewer);
                 for message in state.viewers.left(viewer) {
                     size_request(state, &mut sizes, message);
                 }
@@ -2469,9 +2473,13 @@ fn drain_client(
                 // raises every window it hears of, and shows only the one.
                 let own = state.viewers.solo(viewer).is_none_or(|solo| solo == id);
                 if own && !object_for(known, id).is_some_and(|object| is_menu(state, &object)) {
-                    state.focus = Some(id);
                     state.viewers.focused(viewer, id);
-                    focus_changed = true;
+                    // Someone else typing keeps the keyboard; this viewer's
+                    // keys go to its window when its turn comes.
+                    if !state.keys.held_by_other(viewer, std::time::Instant::now()) {
+                        state.focus = Some(id);
+                        focus_changed = true;
+                    }
                 }
             }
             ClientMessage::Resize { .. }
@@ -2564,6 +2572,15 @@ fn drain_client(
         state.focus = Some(tracked.id);
         state.activate_x11(Some(&surface.id()));
     }
+    // Keys that waited for someone else to stop typing, ahead of anything
+    // new: they were typed first. Marked as let through already.
+    let mut events: Vec<(Viewer, InputEvent, bool)> = events
+        .into_iter()
+        .map(|(viewer, event)| (viewer, event, false))
+        .collect();
+    if let Some((viewer, keys)) = state.keys.due(std::time::Instant::now()) {
+        events.splice(0..0, keys.into_iter().map(|key| (viewer, key, true)));
+    }
     if events.is_empty() {
         return;
     }
@@ -2579,7 +2596,7 @@ fn drain_client(
     }
     let mut taken_over = None;
     let mut events = events.into_iter();
-    while let Some((viewer, event)) = events.next() {
+    while let Some((viewer, event, admitted)) = events.next() {
         // X hands a click to whichever X window is on top at that point, and it
         // reads input it already has before the restack the raise asked for:
         // the click that came with a pointer onto another X window went to the
@@ -2590,8 +2607,22 @@ fn drain_client(
             .is_some_and(|(_, until)| std::time::Instant::now() < *until)
         {
             state.held_input.push((viewer, event));
-            state.held_input.extend(events);
+            state
+                .held_input
+                .extend(events.map(|(viewer, event, _)| (viewer, event)));
             break;
+        }
+        // One person types at a time, in turns: see [`keys`].
+        if matches!(event, InputEvent::Key { .. })
+            && !admitted
+            && !state.keys.key(
+                viewer,
+                state.viewers.agent(viewer),
+                &event,
+                std::time::Instant::now(),
+            )
+        {
+            continue;
         }
         // A press or a key is someone working, not watching: the desktop may
         // be sized to their screen from here on (see [`viewers`]), once this
@@ -2620,8 +2651,9 @@ fn drain_client(
                 .and_then(|object| surfaces.iter().find(|s| s.id() == object))
                 .cloned()
         {
+            // Not closing the other window's menus: the keyboard moving on
+            // between two people's turns is not a click elsewhere.
             state.focus = Some(id);
-            dismiss_popups(state, Some(surface.id()));
             state.activate_x11(Some(&surface.id()));
             let focus = state.keyboard_focus(&surface);
             if keyboard.current_focus().as_ref() != Some(&focus) {
@@ -3411,6 +3443,7 @@ pub fn run_winit(
         x11_restack: None,
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
+        keys: keys::KeyLease::default(),
         keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
@@ -3732,6 +3765,7 @@ pub fn run_headless(
         x11_restack: None,
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
+        keys: keys::KeyLease::default(),
         keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),

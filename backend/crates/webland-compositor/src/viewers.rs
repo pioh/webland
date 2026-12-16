@@ -179,6 +179,11 @@ impl Viewers {
         changed
     }
 
+    /// Whether this viewer is an agent rather than a person.
+    pub(crate) fn agent(&self, viewer: Viewer) -> bool {
+        self.each.get(&viewer).is_some_and(|seen| seen.agent)
+    }
+
     /// The window this viewer shows on its own, if it asked for one.
     pub(crate) fn solo(&self, viewer: Viewer) -> Option<SurfaceId> {
         self.each.get(&viewer)?.solo
