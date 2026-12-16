@@ -94,8 +94,8 @@ impl KeyLease {
             self.hold(viewer, agent, now).typed(event, now);
             return true;
         }
-        let waiting = if let Some(waiting) = self.queues.iter_mut().find(|w| w.viewer == viewer) {
-            waiting
+        let index = if let Some(index) = self.queues.iter().position(|w| w.viewer == viewer) {
+            index
         } else {
             self.queues.push(Waiting {
                 viewer,
@@ -103,8 +103,9 @@ impl KeyLease {
                 since: now,
                 keys: Vec::new(),
             });
-            self.queues.last_mut().expect("just pushed")
+            self.queues.len() - 1
         };
+        let waiting = &mut self.queues[index];
         waiting.keys.push(*event);
         if waiting.keys.len() > MAX_QUEUED {
             tracing::warn!(viewer, "keys waited past the queue's size; dropped");
@@ -168,16 +169,16 @@ impl KeyLease {
         if self
             .holder
             .as_ref()
-            .is_none_or(|holder| holder.viewer != viewer)
+            .is_some_and(|holder| holder.viewer != viewer)
         {
-            self.holder = Some(Holder {
-                viewer,
-                agent,
-                last: now,
-                down: HashSet::new(),
-            });
+            self.holder = None;
         }
-        self.holder.as_mut().expect("just set")
+        self.holder.get_or_insert_with(|| Holder {
+            viewer,
+            agent,
+            last: now,
+            down: HashSet::new(),
+        })
     }
 }
 
