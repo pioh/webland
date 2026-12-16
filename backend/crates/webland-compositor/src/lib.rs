@@ -1819,7 +1819,8 @@ fn on_maximized_window(state: &Webland, popup: &PopupSurface) -> bool {
 /// it has open, so the compositor has to, as any compositor does: by the
 /// positioner's own rules, flipping, sliding or shrinking it to fit inside
 /// the window. A client with a reactive positioner is told the new placement;
-/// for the rest it is only where the browser shows the menu.
+/// for the rest it is only where the browser shows the menu, and a menu that
+/// would have to shrink is closed instead.
 ///
 /// Only once the window changed: when it opens, a menu is kept inside its
 /// window only if that window fills the desktop (see `new_popup`).
@@ -1834,17 +1835,72 @@ fn reconstrain_popups(state: &mut Webland) {
         };
         moved.push((popup.clone(), target, window));
     }
+    let mut closed = Vec::new();
     for (popup, target, window) in moved {
         let placed = state.popup_windows.insert(popup.wl_surface().id(), window);
         if placed.is_none_or(|size| size == window) {
             continue;
         }
-        popup.with_pending_state(|s| {
-            s.geometry = s.positioner.get_unconstrained_geometry(target);
+        let (current, fitted, reactive) = popup.with_pending_state(|s| {
+            (
+                s.geometry,
+                s.positioner.get_unconstrained_geometry(target),
+                s.positioner.reactive,
+            )
         });
-        // Refused for a positioner that is not reactive, which is fine.
-        let _ = popup.send_configure();
+        match refit(current, fitted, reactive) {
+            Refit::Configure(geometry) => {
+                popup.with_pending_state(|s| s.geometry = geometry);
+                let _ = popup.send_configure();
+            }
+            Refit::Move(geometry) => popup.with_pending_state(|s| s.geometry = geometry),
+            Refit::Close => {
+                tracing::info!("closing a menu its window shrank under");
+                closed.push(popup.wl_surface().id());
+            }
+        }
     }
+    if !closed.is_empty() {
+        state.popups.retain(|popup| {
+            if closed.contains(&popup.wl_surface().id()) {
+                popup.send_popup_done();
+                return false;
+            }
+            true
+        });
+    }
+}
+
+/// What becomes of an open popup whose window changed size.
+#[derive(Debug, PartialEq)]
+enum Refit {
+    /// Told to a client with a reactive positioner, which draws it there.
+    Configure(Rectangle<i32, Logical>),
+    /// Moved where the browser shows it; the client, not told, keeps drawing
+    /// it at the size it was given.
+    Move(Rectangle<i32, Logical>),
+    /// Closed: it would have to be smaller, which only the client can draw,
+    /// and a client that did not ask to be told cannot be. Desktops close
+    /// menus when the window beneath them is resized too; opened again, it is
+    /// placed to fit. Chrome's main menu, which is not reactive, otherwise ran
+    /// off the bottom of a window that got shorter.
+    Close,
+}
+
+/// See [`Refit`]: `current` is where the popup is, `fitted` where its
+/// positioner's rules put it inside the window as it is now.
+fn refit(
+    current: Rectangle<i32, Logical>,
+    fitted: Rectangle<i32, Logical>,
+    reactive: bool,
+) -> Refit {
+    if reactive {
+        return Refit::Configure(fitted);
+    }
+    if fitted.size.w < current.size.w || fitted.size.h < current.size.h {
+        return Refit::Close;
+    }
+    Refit::Move(Rectangle::new(fitted.loc, current.size))
 }
 
 /// Close every popup that the newly focused surface does not belong to.
@@ -3751,8 +3807,9 @@ fn tell_scale(surface: &WlSurface, scale: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameClock, HIDDEN_FRAME_INTERVAL, IDLE_FRAME_INTERVAL, INITIAL_FRAME_CREDIT,
-        MAX_FRAME_CREDIT, STALE_FRAME, ancestry, changed_region, clip, crop, pointer_surface,
+        FrameClock, HIDDEN_FRAME_INTERVAL, IDLE_FRAME_INTERVAL, INITIAL_FRAME_CREDIT, Logical,
+        MAX_FRAME_CREDIT, Rectangle, Refit, STALE_FRAME, ancestry, changed_region, clip, crop,
+        pointer_surface, refit,
     };
     use std::time::{Duration, Instant};
     use webland_core::{Point, Rect, Size, SurfaceId};
@@ -3805,6 +3862,29 @@ mod tests {
         ] {
             assert_eq!(pointer_surface(&event), None);
         }
+    }
+
+    #[test]
+    fn a_popup_is_refitted_only_as_far_as_its_client_can_follow() {
+        let at = |x, y, w, h| Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into());
+        let menu = at(1180, 82, 420, 878);
+        // Told, it is drawn wherever and however big it now fits.
+        assert_eq!(
+            refit(menu, at(1180, 82, 420, 478), true),
+            Refit::Configure(at(1180, 82, 420, 478))
+        );
+        // Not told: moving is fine, the picture stays as drawn.
+        assert_eq!(
+            refit(menu, at(880, 82, 420, 878), false),
+            Refit::Move(at(880, 82, 420, 878))
+        );
+        // A window that grew gives no reason to redraw it bigger.
+        assert_eq!(
+            refit(at(1180, 82, 420, 478), at(1180, 82, 420, 878), false),
+            Refit::Move(at(1180, 82, 420, 478))
+        );
+        // Shrinking it is the client's to draw: closed.
+        assert_eq!(refit(menu, at(1180, 82, 420, 478), false), Refit::Close);
     }
 
     #[test]
