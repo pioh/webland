@@ -1,4 +1,4 @@
-//! Click-to-photon, which is the number Phase 3 is judged on.
+//! Click-to-photon: from an input to the frame it causes.
 //!
 //! Both ends of the measurement happen in this process, the input is dispatched
 //! here and the frame it causes is drawn here, so `performance.now()` is

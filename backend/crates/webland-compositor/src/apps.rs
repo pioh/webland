@@ -88,7 +88,7 @@ impl Applications {
     /// fine as a timer tick, so a removal in the same tick as the last look
     /// would leave a dead entry in the launcher for the rest of the session.
     ///
-    /// ponytail: an edit to a file already there is still missed, since its name
+    /// Limitation: an edit to a file already there is still missed, since its name
     /// did not change. Installing and removing is what a launcher goes stale
     /// over; stat the files too if editing one in place ever matters.
     pub fn refresh(&mut self) -> bool {
@@ -387,7 +387,7 @@ fn read_entry(path: &Path) -> Option<(String, String, Option<String>)> {
 /// `Icon=` is either an absolute path or a name to look up under the icon
 /// theme directories.
 ///
-/// ponytail: `hicolor` and `pixmaps` only: no `index.theme` parsing, so an
+/// Limitation: `hicolor` and `pixmaps` only: no `index.theme` parsing, so an
 /// icon that exists solely in the user's chosen theme is missed. hicolor is the
 /// spec's fallback and where applications install themselves, which covers
 /// nearly all of them; read the theme when one turns up missing.
@@ -484,7 +484,7 @@ pub fn icon_data_url(name: &str) -> Option<String> {
     // The listing goes over the wire in a single message, so one oversized icon
     // would be paid for by every browser that connects. None is better.
     //
-    // ponytail: taken at whatever size it was installed, since downscaling means
+    // Limitation: taken at whatever size it was installed, since downscaling means
     // a PNG decoder. An application that ships one huge icon and no smaller one
     // (VS Code, 220 KiB) is most of what the listing costs; decode and downscale
     // if that ever matters.

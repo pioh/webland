@@ -1,8 +1,7 @@
 //! Measure what the frame stream actually costs on the wire, and check that it
 //! reconstructs.
 //!
-//! Phase 2 is not done until its numbers are met (see `docs/roadmap.md`), so
-//! this connects exactly as the browser does, asks for a keyframe, applies each
+//! The wire cost is measured as a browser would see it, so this connects exactly as the browser does, asks for a keyframe, applies each
 //! damage rectangle to its own copy of the surface, acks every frame so the
 //! compositor's frame clock keeps turning, and reports the rate. At the end it
 //! asks for one more keyframe and compares: with an idle client its copy must be

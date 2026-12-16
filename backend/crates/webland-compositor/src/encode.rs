@@ -1,6 +1,6 @@
 //! H.264 encode on the GPU, via VA-API.
 //!
-//! Phase 2 gate 4 asks for 1080p60 inside a sane video bitrate. Deflated pixels
+//! The stream has to carry 1080p60 inside a sane video bitrate. Deflated pixels
 //! cannot get there; a scrolling terminal costs ~47 Mbit/s that way, because
 //! deflate has no idea that this frame resembles the last one. H.264 does.
 //!

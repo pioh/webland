@@ -1,6 +1,6 @@
 //! Does the encoder produce a real H.264 stream, and at what bitrate?
 //!
-//! Phase 2 gate 4 wants 1080p60 inside a sane video bitrate, so this encodes
+//! The stream has to carry 1080p60 inside a sane video bitrate, so this encodes
 //! five seconds of moving 1080p and writes Annex B to a file. Decoding that file
 //! with ffmpeg is the other half of the check: a stream that only we can read is
 //! no use to a browser.

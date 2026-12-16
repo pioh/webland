@@ -85,7 +85,7 @@ pub fn inflate(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
 ///
 /// A terminal is just a highly compressible video: every surface travels this
 /// path, `Raw` for the `wl_shm` easy case and a real codec for dmabuf clients
-/// encoded on the GPU (see Decision 2 in the roadmap).
+/// encoded on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
     /// Uncompressed pixels. The `wl_shm` path, and the simplest to bring up.
@@ -265,7 +265,7 @@ pub enum Press {
 /// Input originating in the browser, on its way to a Wayland client.
 ///
 /// The keyboard shape is intentionally minimal: xkb keymaps, key repeat and IME
-/// are Phase 3 problems, not Phase 0 ones. `keycode` is a raw evdev code, the
+/// are the compositor's business, not the wire's. `keycode` is a raw evdev code, the
 /// unit the compositor ultimately needs.
 ///
 /// Motion and scroll name the surface they landed on, and nothing else does.
@@ -448,8 +448,8 @@ pub enum ClientMessage {
     /// Input on its way to a Wayland client.
     Input(InputEvent),
     /// The browser has presented a frame of this surface and is ready for the
-    /// next one. This is what lets the browser drive the frame clock
-    /// (Decision 3): the server holds back until it arrives, so the in-flight
+    /// next one. This is what lets the browser drive the frame clock: the
+    /// server holds back until it arrives, so the in-flight
     /// queue stays bounded.
     ///
     /// The surface is named because credit is per surface. A global clock would

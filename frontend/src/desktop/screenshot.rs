@@ -6,7 +6,7 @@
 //! titlebar is. The panel is not part of the output and is left out, and so is
 //! any overlay; slurp's selection is gone by the time grim looks anyway.
 //!
-//! ponytail: the titlebar is a fill and the title, without its buttons, borders
+//! Limitation: the titlebar is a fill and the title, without its buttons, borders
 //! or shadows, since a page cannot draw its own DOM into a canvas. Draw the
 //! buttons too if a screenshot ever needs to look exactly like the screen.
 

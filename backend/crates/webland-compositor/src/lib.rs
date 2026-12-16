@@ -4,9 +4,8 @@
 //! through `XWayland`, which lives in [`xwayland`] and reaches the rest of this
 //! module as surfaces like any other.
 //!
-//! Phase 1 ([`run_winit`]): render mapped surfaces into a window on the host
-//! desktop, so a real Wayland client can connect and be seen. No headless
-//! output, no browser, no streaming yet; that is Phase 2.
+//! [`run_winit`] renders mapped surfaces into a window on the host desktop, so
+//! a real Wayland client can connect and be seen without a browser.
 //!
 //! Adapted from smithay's `minimal` example, routed through
 //! `smithay::reexports::*` and kept free of `unsafe` (the workspace denies it,
@@ -681,7 +680,7 @@ impl DmabufHandler for Webland {
         &mut self.dmabuf_state
     }
 
-    // ponytail: accepts without importing. The renderer lives in `run_headless`,
+    // Limitation: accepts without importing. The renderer lives in `run_headless`,
     // not in this state, and the formats we advertise came from that same
     // renderer, so a buffer that fails here would be a surprise. A failed
     // import at capture time just skips the frame. Import here (and hold the
@@ -719,7 +718,7 @@ impl SeatHandler for Webland {
     /// client and what a browser can draw without being sent a picture: the
     /// names are CSS's names.
     ///
-    /// ponytail: a client that sets a cursor surface instead, an older toolkit,
+    /// Limitation: a client that sets a cursor surface instead, an older toolkit,
     /// or one drawing a custom cursor, gets the arrow. Streaming that surface
     /// is another window's worth of machinery for a 24-pixel image; do it if a
     /// real application turns out to need it.
@@ -1270,7 +1269,7 @@ const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_
 
 /// The most frames allowed in flight, however long the round trip.
 ///
-/// This is the latency bound from Decision 3 expressed as a number: at 60Hz it
+/// This is the latency bound expressed as a number: at 60Hz it
 /// is a fifth of a second of queued frames, and a link slower than that should
 /// drop frames rather than build a queue nobody wants to watch.
 const MAX_FRAME_CREDIT: i32 = 12;
@@ -1281,7 +1280,7 @@ const MAX_FRAME_CREDIT: i32 = 12;
 /// with the wrong send, which read a loopback round trip as seconds.
 const STALE_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Paces `wl_surface.frame` callbacks against the browser (Decision 3).
+/// Paces `wl_surface.frame` callbacks against the browser.
 ///
 /// Wayland clients redraw only when the compositor fires their frame callback.
 /// Firing on the compositor's own loop rate lets a client run ahead of a browser
@@ -2243,7 +2242,7 @@ fn clip(offset: (i32, i32), size: (i32, i32), image: Size) -> Rect {
 /// contents in a subsurface. Reading the toplevel's own buffer therefore gives
 /// a black window, so render the whole tree and read that back instead.
 ///
-/// ponytail: a texture allocated per frame, then read back to the CPU, which
+/// Limitation: a texture allocated per frame, then read back to the CPU, which
 /// costs such a client the zero-copy path, landing it on the CPU encoder like an
 /// shm client. Rendering into one gbm-allocated dmabuf held across frames and
 /// handing the encoder its fds is the upgrade.
@@ -2405,8 +2404,8 @@ fn tree_commits(root: &WlSurface) -> Vec<CommitCounter> {
 
 /// Copy a surface's committed dmabuf contents by way of the GPU.
 ///
-/// ponytail: this reads the buffer back to the CPU, which is precisely what
-/// Decision 2 forbids; the frame then goes down the same Deflate path as an
+/// Limitation: this reads the buffer back to the CPU, which is precisely what
+/// the GPU path exists to avoid; the frame then goes down the same Deflate path as an
 /// shm one. It exists so that advertising the dmabuf global does not black out
 /// every client that takes it up. Deleted when VA-API encodes from the dmabuf
 /// directly, which is the actual gate.
@@ -3559,7 +3558,7 @@ pub fn run_winit(
 
     let compositor_state = CompositorState::new::<Webland>(&dh);
     let shm_state = ShmState::new::<Webland>(&dh, vec![]);
-    // Phase 1 renders through winit's own GL context; no dmabuf global here.
+    // The window renders through winit's own GL context; no dmabuf global here.
     let dmabuf_state = DmabufState::new();
     let xdg_shell_state = XdgShellState::new::<Webland>(&dh);
     // The global is registered on the display, not held by the returned value,
@@ -3858,7 +3857,7 @@ pub fn run_headless(
         // frame made from one. Offering LINEAR alone makes the client allocate
         // something importable, so the zero-copy path is available at all.
         //
-        // ponytail: LINEAR is the one modifier certain to work everywhere, at
+        // Limitation: LINEAR is the one modifier certain to work everywhere, at
         // the cost of the client rendering into an untiled buffer. Querying
         // VA-API for the tiled modifiers it can import would be faster for the
         // client and is the upgrade path.

@@ -180,7 +180,7 @@ impl Scene {
         // minimize are three different call sites. Watching the list catches
         // all of them and anything added later.
         //
-        // ponytail: that includes every frame of a drag. It is a few dozen
+        // Limitation: that includes every frame of a drag. It is a few dozen
         // bytes into `sessionStorage`; throttle it if a profile ever says so.
         let windows = scene.windows;
         Effect::new(move |_| windows.with(|open| remembered::save(open)));
@@ -337,7 +337,7 @@ impl Scene {
     /// Say that a surface's frame is now on screen, and ask for the next one.
     ///
     /// Called on presentation rather than on arrival. The browser drives the
-    /// frame clock (Decision 3), and it can only do that by acking what it has
+    /// frame clock, and it can only do that by acking what it has
     /// actually drawn: acking on receipt told the compositor to send more while
     /// the decoder was still working through the last batch, which is an
     /// unbounded decode queue and exactly the backlog the clock exists to stop.

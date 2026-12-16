@@ -112,7 +112,7 @@ pub fn Window(
     view! {
         // `bare` drops the shell's titlebar for a window that drew its own.
         //
-        // ponytail: it is dropped for anything that never asked to be decorated,
+        // Limitation: it is dropped for anything that never asked to be decorated,
         // which xdg-decoration says to read as "the client decorates itself";
         // true of GTK, and of nothing that draws no chrome at all. Such a window
         // keeps its resize handles and moves on alt-drag, but loses the shell's

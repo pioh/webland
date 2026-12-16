@@ -495,7 +495,7 @@ async fn serve_connection(
 ///
 /// Each connected browser receives every frame the compositor pushes into
 /// `sink`, and everything it sends back, input, and the frame acks that pace
-/// `wl_surface.frame` (Decision 3), is forwarded to the compositor on `client`.
+/// `wl_surface.frame`, is forwarded to the compositor on `client`.
 /// Enabled via the `WEBLAND_WS` env var so it never interferes with the window.
 /// Every request but the login has to carry one of `auth`'s sessions.
 ///

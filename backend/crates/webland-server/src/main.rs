@@ -1,7 +1,7 @@
 //! Webland server: hosts the compositor and, in production, serves the browser
 //! frontend (`WEBLAND_SITE`).
 //!
-//! Phase 2 (in progress): a WebSocket transport carries `webland-protocol`
+//! A WebSocket transport carries `webland-protocol`
 //! frames from the compositor to the browser, and carries input and frame acks
 //! back. Set `WEBLAND_WS=127.0.0.1:PORT` to bring it up; `WEBLAND_HEADLESS`
 //! drops the local window so the browser is the only display.

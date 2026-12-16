@@ -13,7 +13,7 @@
 //! progress would have nothing to start its decoder from. Nothing runs at all
 //! while nobody is watching.
 //!
-//! ponytail: `WebM` through `MediaSource` buffers, so this is a media path
+//! Limitation: `WebM` through `MediaSource` buffers, so this is a media path
 //! (a video, a music player) and not a low-latency one, expect a few hundred
 //! milliseconds. Raw Opus packets into `WebCodecs`' `AudioDecoder` is the
 //! upgrade if a click ever has to be heard the instant it is made.
@@ -94,7 +94,7 @@ const OWNER: &str = "device.webland.pid";
 /// sessions at once is unusual, but taking the audio out from under one of them
 /// would be a strange way to start.
 ///
-/// ponytail: the private bus leaks the same way; a `dbus-daemon` whose parent
+/// Limitation: the private bus leaks the same way; a `dbus-daemon` whose parent
 /// was killed keeps running until logout. It is idle and invisible, where a
 /// stray sink shows up in the machine's mixer; give it the same treatment if
 /// the strays ever become a nuisance.

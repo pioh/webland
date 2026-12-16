@@ -115,7 +115,7 @@ pub fn connect(status: RwSignal<String>, scene: Scene) -> Option<Rc<WebSocketTra
     // comes off the wire. H.264 decoding finishes on the GPU well after the
     // packet arrives, and acking on arrival told the compositor to send more
     // while the decoder was still behind; the browser is supposed to drive the
-    // frame clock (Decision 3), and it cannot do that by acking work it has not
+    // frame clock, and it cannot do that by acking work it has not
     // done.
     {
         let ack = transport.clone();
@@ -125,7 +125,6 @@ pub fn connect(status: RwSignal<String>, scene: Scene) -> Option<Rc<WebSocketTra
                 hidden_acks.borrow_mut().remove(&id.0);
                 true
             } else {
-                // Off-screen frame pacing throttling (Roadmap Risk #5):
                 // Minimized windows and windows on inactive workspaces are
                 // throttled to an idle presentation rate (500ms / 2 FPS). The
                 // compositor's per-surface FrameClock withholds

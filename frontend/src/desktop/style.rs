@@ -80,7 +80,7 @@ pub fn title(scene: StoredValue<Scene, LocalStorage>, id: u64) -> String {
 /// succeeds and shows nothing ever after. Another workspace hides a window
 /// exactly as minimizing does, and for the same reason.
 ///
-/// ponytail: a hidden window goes on streaming, and off-screen surfaces are the
+/// Limitation: a hidden window goes on streaming, and off-screen surfaces are the
 /// encode cost the roadmap's risk table flags. Tell the compositor to stop
 /// sending them if window count starts to hurt.
 pub fn frame(scene: StoredValue<Scene, LocalStorage>, id: u64, workspace: u32) -> String {
