@@ -90,7 +90,14 @@ pub async fn open(
         Some(url) if web_address(url) => Some(url.to_owned()),
         Some(_) => return error(StatusCode::BAD_REQUEST, "only an http(s) address opens"),
     };
-    tracing::info!(user = %identity.key, ?url, "opening a browser window on request");
+    // Asked of the server, so that a 202 means a browser will be started.
+    if std::env::var_os("WEBLAND_SPAWN").is_none() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no browser is set to open windows with (WEBLAND_SPAWN)",
+        );
+    }
+    tracing::info!(user = %identity.key, host = ?url.as_deref().map(host_of), "opening a browser window on request");
     if let Some(audit) = crate::audit::audit() {
         audit.asked_open(&identity, false, "api");
     }
@@ -107,10 +114,31 @@ pub async fn open(
 /// `http` or `https`, nothing a terminal or a log line would read twice, and
 /// not so long it is something other than an address.
 fn web_address(url: &str) -> bool {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        && url.len() <= MAX_URL
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    if url.len() > MAX_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    // A host, not an empty authority, nor one a browser reads otherwise.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !host.is_empty()
+        && !host.starts_with(':')
+        && !rest.contains('\\')
+}
+
+/// The host of an address [`web_address`] took, for the logs: the rest may
+/// carry anything, a token in a query say.
+fn host_of(url: &str) -> &str {
+    url.split_once("://")
+        .map_or("", |(_, rest)| {
+            rest.split(['/', '?', '#']).next().unwrap_or_default()
+        })
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
 }
 
 fn ok(status: StatusCode) -> Response {
@@ -137,7 +165,11 @@ mod tests {
 
     #[test]
     fn only_web_addresses_open() {
-        assert!(web_address("https://www.google.com/recaptcha/api2/demo"));
+        assert!(web_address("https://example.org/path?query#fragment"));
+        assert_eq!(
+            super::host_of("https://user:pw@example.org:8443/a?token=1"),
+            "example.org:8443"
+        );
         assert!(web_address("HTTP://example.org"));
         for refused in [
             "file:///etc/passwd",
@@ -147,6 +179,9 @@ mod tests {
             "https://example.org/a b",
             "https://example.org/\nnext",
             "http:/missing",
+            "http:///no-host",
+            "https://:443/",
+            "https://example.org\\@evil.example/",
         ] {
             assert!(!web_address(refused), "{refused}");
         }
