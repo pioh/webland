@@ -1701,8 +1701,8 @@ fn toplevel_title(surface: &WlSurface) -> Option<String> {
 fn dmabuf_planes(surface: &WlSurface) -> Option<Planes> {
     // Only a client that draws its whole window into one buffer can hand that
     // buffer straight to the encoder. One with subsurfaces has to be composited
-    // first, and `capture` does that.
-    if !get_children(surface).is_empty() {
+    // first, and `capture` does that, as it crops one that shows only part.
+    if !get_children(surface).is_empty() || cropped(surface) {
         return None;
     }
     let buffer = with_renderer_surface_state(surface, |s| s.buffer().cloned())??;
@@ -1735,7 +1735,8 @@ fn capture(
 ) -> Option<(Size, Vec<u8>)> {
     // A client with subsurfaces has to be composited, which needs a renderer,
     // so under winit, which has none to spare here, such a window sends nothing.
-    if !get_children(surface).is_empty() {
+    // So does one that shows only part of its buffer.
+    if !get_children(surface).is_empty() || cropped(surface) {
         let renderer = renderer?;
         let captured = capture_tree(renderer, surface, scale);
         release_readback(renderer);
@@ -1748,6 +1749,27 @@ fn capture(
     let captured = capture_dmabuf(renderer, surface);
     release_readback(renderer);
     captured
+}
+
+/// Whether a client shows only part of its buffer (`wp_viewport.set_source`).
+///
+/// Chrome does, shrinking a window: it draws the smaller window into the
+/// corner of a buffer of the old size and crops to it, until it gets round
+/// to buffers of the new size. Copied whole, that buffer showed the window
+/// shrunk into its corner with the stale rest around it, and the page then
+/// scaled that down too: smaller than the page, and back to normal only some
+/// time later.
+fn cropped(surface: &WlSurface) -> bool {
+    with_renderer_surface_state(surface, |state| {
+        let (Some(view), Some(size)) = (state.view(), state.buffer_size()) else {
+            return false;
+        };
+        view.src.loc.x.abs() > 0.5
+            || view.src.loc.y.abs() > 0.5
+            || (view.src.size.w - f64::from(size.w)).abs() > 0.5
+            || (view.src.size.h - f64::from(size.h)).abs() > 0.5
+    })
+    .unwrap_or(false)
 }
 
 /// Free what a readback left behind: the pixel buffer and its mapping, the
@@ -2184,7 +2206,7 @@ fn content_rect(surface: &WlSurface, image: Size, scale: f64) -> Rect {
 /// Image pixels per logical pixel: whatever the client drew at, for a surface
 /// sent as its own buffer, and the output's scale for one composited here.
 fn image_scale(surface: &WlSurface, scale: f64) -> f64 {
-    if !get_children(surface).is_empty() {
+    if !get_children(surface).is_empty() || cropped(surface) {
         return scale;
     }
     with_renderer_surface_state(surface, |state| {
