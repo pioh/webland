@@ -77,6 +77,7 @@ use smithay::input::keyboard::{FilterResult, KeyboardHandle, XkbConfig};
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
     WindowSurfaceType, find_popup_root_surface, layer_map_for_output,
+    utils::under_from_surface_tree,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle,
@@ -837,6 +838,7 @@ fn inject_input(
             let dx = location.x - state.pointer_location.x;
             let dy = location.y - state.pointer_location.y;
             let grabbed = pointer.is_grabbed();
+            let focus = Some(pointer_target(surface, location));
             // The browser sends one ahead of every click and wheel notch, mostly
             // where the pointer already is. Passed on, Xwayland sends it from
             // its absolute pointer device and the scroll from its relative one,
@@ -844,13 +846,11 @@ fn inject_input(
             if dx == 0.0
                 && dy == 0.0
                 && !grabbed
-                && pointer.current_focus().as_ref() == Some(surface)
+                && pointer.current_focus() == focus.as_ref().map(|(target, _)| target.clone())
             {
                 return;
             }
             state.pointer_location = location;
-            // The single surface sits at the origin: surface-local == compositor.
-            let focus = Some((surface.clone(), (0.0, 0.0).into()));
             let motion = MotionEvent {
                 location,
                 serial,
@@ -861,12 +861,12 @@ fn inject_input(
             // it and is dropped, the pointer put back where it last was: the
             // click after a menu closed landed there instead of where aimed.
             if grabbed && !pointer.is_grabbed() {
-                pointer.motion(state, focus, &motion);
+                pointer.motion(state, focus.clone(), &motion);
             }
             if dx != 0.0 || dy != 0.0 {
                 pointer.relative_motion(
                     state,
-                    Some((surface.clone(), (0.0, 0.0).into())),
+                    focus,
                     &RelativeMotionEvent {
                         delta: (dx, dy).into(),
                         delta_unaccel: (dx, dy).into(),
@@ -963,10 +963,11 @@ fn inject_input(
             // not moved across since it was last raised, parked there, or over
             // a window that just appeared underneath it, would otherwise land
             // in whatever was focused before, so the focus is taken first.
-            if pointer.current_focus().as_ref() != Some(surface) {
+            let (target, origin) = pointer_target(surface, state.pointer_location);
+            if pointer.current_focus().as_ref() != Some(&target) {
                 pointer.motion(
                     state,
-                    Some((surface.clone(), (0.0, 0.0).into())),
+                    Some((target, origin)),
                     &MotionEvent {
                         location: state.pointer_location,
                         serial,
@@ -991,6 +992,25 @@ fn inject_input(
             pointer.frame(state);
         }
     }
+}
+
+/// The surface of `root`'s tree under `location`, and where it sits, as the
+/// pointer focus.
+///
+/// Everything a window streams is composited into one picture, so the browser
+/// can only name the window; which of its surfaces the pointer is over is for
+/// the compositor to work out. Chrome draws its profile and extensions menus
+/// as subsurfaces of the browser window: given to the window, the pointer
+/// never entered the menu, nothing in it lit up, and a click went to the page
+/// underneath, which Chrome takes as a click outside and closes the menu.
+fn pointer_target(
+    root: &WlSurface,
+    location: Point<f64, Logical>,
+) -> (WlSurface, Point<f64, Logical>) {
+    under_from_surface_tree(root, location, (0, 0), WindowSurfaceType::ALL).map_or_else(
+        || (root.clone(), Point::from((0.0, 0.0))),
+        |(surface, at)| (surface, at.to_f64()),
+    )
 }
 
 /// Pixels of scroll one wheel notch stands for, which is what a browser reports
