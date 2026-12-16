@@ -138,7 +138,7 @@ impl Proxy {
         read_password(&token_file)?;
         tracing::info!(file = %token_file.display(), "proxy: key file");
         // Only a path on this site: the address is sent back as a redirect.
-        let refresh = refresh.filter(|path| path.starts_with('/') && !path.starts_with("//"));
+        let refresh = refresh.filter(|path| site_path(path));
         if let Some(cookie) = &cookie {
             tracing::info!(%cookie, refresh = ?refresh, "proxy: a signed cookie lets people in");
         } else {
@@ -157,13 +157,7 @@ impl Proxy {
     /// valid one.
     fn ticket(&self, request: &Request) -> Option<Identity> {
         let name = self.cookie.as_deref()?;
-        let value = request
-            .headers()
-            .get_all(COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))?;
+        let value = cookie(request, name)?;
         let key = read_password(&self.token_file).ok()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -356,8 +350,18 @@ fn check(user: &str, password: &str) -> bool {
 fn check_file(path: &Path, password: &str) -> bool {
     match read_password(path) {
         Ok(expected) => {
-            let (a, b) = (expected.as_bytes(), password.as_bytes());
-            a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+            // Digests compared, not the passwords: the same 32 bytes whatever
+            // was typed, so the time taken tells nothing of the length or of
+            // how much of it was right.
+            use sha2::Digest as _;
+            let (a, b) = (
+                sha2::Sha256::digest(expected),
+                sha2::Sha256::digest(password),
+            );
+            a.iter()
+                .zip(b.iter())
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                == 0
         }
         Err(err) => {
             tracing::error!(file = %path.display(), %err, "greeter: password file unusable");
@@ -405,6 +409,17 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut request: Request, next: 
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
+}
+
+/// Whether `path` is a path on this site, and nothing a browser would read as
+/// another: it reads `\` as `/` and drops tabs and newlines in an address, so
+/// `/\evil.example` is `//evil.example`.
+pub(crate) fn site_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path
+            .chars()
+            .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
 }
 
 /// Middleware for the proxy's listener: pass on only a request carrying the
@@ -479,13 +494,21 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 /// The session id in the request's cookies, if there is one.
 fn presented(request: &Request) -> Option<&str> {
-    request
+    cookie(request, COOKIE_NAME)
+}
+
+/// The cookie called `name`, if the request carries exactly one. Two of the
+/// same name are one set by someone else besides, and neither is believed.
+fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let mut found = request
         .headers()
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
+        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='));
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
 }
 
 #[cfg(test)]
@@ -530,6 +553,34 @@ mod tests {
             ("origin", "null"),
             ("host", "127.0.0.1:9001"),
         ])));
+    }
+
+    #[test]
+    fn a_cookie_given_twice_is_not_believed() {
+        let request = |cookies: &str| {
+            axum::http::Request::builder()
+                .header("cookie", cookies)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(super::cookie(&request("a=1; b=2"), "b"), Some("2"));
+        assert_eq!(super::cookie(&request("b=1; b=2"), "b"), None);
+        assert_eq!(super::cookie(&request("bb=1"), "b"), None);
+    }
+
+    #[test]
+    fn only_paths_on_this_site_are_taken() {
+        assert!(super::site_path("/start/"));
+        assert!(super::site_path("/refresh?x=1"));
+        for path in [
+            "//evil.example",
+            "/\\evil.example",
+            "/\t/evil.example",
+            "https://evil.example",
+            "home",
+        ] {
+            assert!(!super::site_path(path), "{path}");
+        }
     }
 
     #[test]

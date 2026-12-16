@@ -87,9 +87,9 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 ///
 /// Dropping it the moment the queue filled cost a link that merely hiccupped
 /// (a keyframe burst over a slow hop) the whole session. Waiting holds this
-/// browser's frames back in the broadcast queue instead, and if that overflows
-/// too, the lag is answered with a keyframe; only a browser that has stopped
-/// reading altogether runs out the clock.
+/// browser's frames back in the broadcast queue instead. If that overflows too,
+/// or the browser stops reading altogether, it is dropped, and its page
+/// reloads and starts again from a keyframe.
 const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Queue a message, waiting up to [`STALL`] for room. `false` once the browser
@@ -660,7 +660,7 @@ fn home_url() -> Option<axum::http::HeaderValue> {
     let url = std::env::var("WEBLAND_HOME_URL")
         .ok()
         .filter(|url| !url.is_empty())?;
-    let value = (url.starts_with('/') && !url.starts_with("//"))
+    let value = crate::auth::site_path(&url)
         .then(|| axum::http::HeaderValue::from_str(&url).ok())
         .flatten();
     if value.is_some() {
@@ -1054,6 +1054,18 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_sending_past_its_budget_is_cut_off() {
+        let mut budget = super::Budget::default();
+        for _ in 0..super::MAX_MESSAGES_PER_SECOND {
+            assert!(budget.spend(16));
+        }
+        assert!(!budget.spend(16));
+        let mut budget = super::Budget::default();
+        assert!(budget.spend(super::MAX_BYTES_PER_SECOND));
+        assert!(!budget.spend(1));
     }
 
     /// A socket request as the browser makes it, with the session cookie if given.

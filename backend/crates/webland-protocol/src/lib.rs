@@ -587,6 +587,13 @@ mod tests {
         ClientMessage, ClipboardData, Codec, InputEvent, ServerMessage, SurfaceCreated,
         SurfaceFrame, decode, encode,
     };
+
+    #[test]
+    fn inflating_stops_at_the_limit() {
+        let packed = super::deflate(&[7u8; 4096]);
+        assert_eq!(super::inflate_limited(&packed, 4096).unwrap().len(), 4096);
+        assert!(super::inflate_limited(&packed, 4095).is_err());
+    }
     use webland_core::{Point, Rect, Size, SurfaceId};
 
     // Round-trips through the real wire codec (`encode`/`decode`); the exact
