@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use webland_compositor::FromViewer;
 use webland_protocol::{ClientMessage, ServerMessage, decode, encode};
 
 use crate::audio;
@@ -128,7 +129,7 @@ impl Connection {
 #[derive(Clone)]
 struct AppState {
     sink: FrameSink,
-    client: mpsc::UnboundedSender<ClientMessage>,
+    client: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
     notifications: Option<std::sync::Arc<Notifications>>,
 }
@@ -164,7 +165,7 @@ async fn handle_ws(
     socket: WebSocket,
     peer: SocketAddr,
     sink: FrameSink,
-    client_tx: mpsc::UnboundedSender<ClientMessage>,
+    client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
     notifications: Option<std::sync::Arc<Notifications>>,
 ) {
@@ -269,10 +270,15 @@ async fn serve_connection(
     mut connection: Connection,
     peer: SocketAddr,
     sink: FrameSink,
-    client_tx: mpsc::UnboundedSender<ClientMessage>,
+    client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
     notifications: Option<std::sync::Arc<Notifications>>,
 ) {
+    // Every browser is told apart, so the compositor can let only one of them
+    // size the desktop and send each one's keys where that one clicked.
+    static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(%peer, viewer, "viewer");
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
     // at the end of this task.
@@ -337,7 +343,10 @@ async fn serve_connection(
                 // The ack credits the compositor's frame
                 // clock for that surface.
                 Some(ClientMessage::FramePresented { id }) => {
-                    let _ = client_tx.send(ClientMessage::FramePresented { id });
+                    let _ = client_tx.send(FromViewer::Message(
+                        viewer,
+                        ClientMessage::FramePresented { id },
+                    ));
                 }
                 // The tray is the server's own business:
                 // these never reach the compositor.
@@ -374,7 +383,7 @@ async fn serve_connection(
                     }
                 }
                 Some(message) => {
-                    let _ = client_tx.send(message);
+                    let _ = client_tx.send(FromViewer::Message(viewer, message));
                 }
                 None => break,
             },
@@ -382,7 +391,8 @@ async fn serve_connection(
         }
     }
     pump.abort();
-    tracing::info!(%peer, "browser disconnected");
+    let _ = client_tx.send(FromViewer::Left(viewer));
+    tracing::info!(%peer, viewer, "browser disconnected");
 }
 
 /// Run a WebSocket and HTTP API server on a background thread.
@@ -398,7 +408,7 @@ async fn serve_connection(
 pub fn spawn_server(
     listener: std::net::TcpListener,
     sink: FrameSink,
-    client: mpsc::UnboundedSender<ClientMessage>,
+    client: mpsc::UnboundedSender<FromViewer>,
     bus: Option<String>,
     auth: std::sync::Arc<crate::auth::Auth>,
     site: Option<std::path::PathBuf>,
@@ -578,7 +588,10 @@ mod tests {
         input.send(key.clone()).unwrap();
         let forwarded =
             tokio::time::timeout(std::time::Duration::from_millis(500), client_rx.recv()).await;
-        assert_eq!(forwarded.ok().flatten(), Some(key));
+        assert!(matches!(
+            forwarded.ok().flatten(),
+            Some(webland_compositor::FromViewer::Message(_, message)) if message == key
+        ));
     }
 
     /// Accept one connection and finish its handshake, as the server loop does.

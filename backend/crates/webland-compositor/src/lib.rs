@@ -52,6 +52,7 @@ mod cursors;
 pub mod encode;
 mod screencopy;
 pub mod spawn;
+mod viewers;
 mod xwayland;
 
 use smithay::backend::allocator::{Buffer, Fourcc, Modifier};
@@ -133,6 +134,7 @@ use smithay::reexports::calloop::{EventLoop, LoopHandle};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, Mode as Trigger, PostAction};
 pub use smithay::reexports::calloop::ping::{PingSource, make_ping};
+pub use viewers::{FromViewer, Viewer};
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::shell::wlr_layer::{
     Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
@@ -234,7 +236,10 @@ pub struct Webland {
     /// restacked it: see [`Webland::raise_x11`].
     x11_restack: Option<(X11Surface, std::time::Instant)>,
     /// Browser input waiting behind `x11_restack`, oldest first.
-    held_input: Vec<InputEvent>,
+    held_input: Vec<(Viewer, InputEvent)>,
+    /// Who is watching, which of them sizes the desktop, and where each one
+    /// last put the keyboard.
+    viewers: viewers::Viewers,
     /// Open popups (menus, tooltips, combobox lists) oldest first, so a
     /// submenu always follows the menu it came from.
     popups: Vec<PopupSurface>,
@@ -1968,7 +1973,7 @@ struct Session<'a> {
 
 fn drain_client(
     state: &mut Webland,
-    poll_client: &mut Option<Box<dyn FnMut() -> Option<ClientMessage>>>,
+    poll_client: &mut Option<Box<dyn FnMut() -> Option<FromViewer>>>,
     known: &mut HashMap<ObjectId, Tracked>,
     session: &Session<'_>,
 ) {
@@ -1985,15 +1990,27 @@ fn drain_client(
     };
     let mut events = std::mem::take(&mut state.held_input);
     let mut focus_changed = false;
-    let mut resize = None;
+    let mut sizes = Sizes::default();
     let mut closing = Vec::new();
     let mut launching = Vec::new();
     let mut running = Vec::new();
-    let mut maximizing = Vec::new();
-    let mut sizing = Vec::new();
-    while let Some(message) = poll() {
+    while let Some(incoming) = poll() {
+        let (viewer, message) = match incoming {
+            FromViewer::Message(viewer, message) => (viewer, message),
+            FromViewer::Left(viewer) => {
+                for message in state.viewers.left(viewer) {
+                    size_request(state, &mut sizes, message);
+                }
+                continue;
+            }
+        };
+        // Only one viewer sizes the desktop; what the rest ask for is kept
+        // for when one of them takes over. See [`viewers`].
+        if !state.viewers.sizes(viewer, &message) {
+            continue;
+        }
         match message {
-            ClientMessage::Input(event) => events.push(event),
+            ClientMessage::Input(event) => events.push((viewer, event)),
             ClientMessage::FramePresented { id } => {
                 if let Some(tracked) = known.values_mut().find(|tracked| tracked.id == id) {
                     tracked.clock.on_ack(std::time::Instant::now());
@@ -2034,13 +2051,10 @@ fn drain_client(
                     focus_changed = true;
                 }
             }
-            ClientMessage::Resize {
-                size,
-                scale,
-                screen,
-                maximized,
-                framed,
-            } => resize = Some((size, scale, screen, maximized, framed)),
+            ClientMessage::Resize { .. }
+            | ClientMessage::RefreshRate { .. }
+            | ClientMessage::SetMaximized { .. }
+            | ClientMessage::SetSize { .. } => size_request(state, &mut sizes, message),
             ClientMessage::Screenshot {
                 width,
                 height,
@@ -2049,19 +2063,9 @@ fn drain_client(
                 Ok(rgba) => state.screencopy.fulfill(width, height, &rgba),
                 Err(err) => tracing::warn!(%err, "unreadable screenshot"),
             },
-            // Outside 30 to 360 Hz is a measurement gone wrong, not a screen.
-            ClientMessage::RefreshRate { millihertz }
-                if (30_000..=360_000).contains(&millihertz) =>
-            {
-                state.frame_interval =
-                    std::time::Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
-                tracing::info!(millihertz, "browser refresh rate");
-            }
             ClientMessage::CloseSurface { id } => closing.push(id),
             ClientMessage::Launch { id } => launching.push(id),
             ClientMessage::Run { command } => running.push(command),
-            ClientMessage::SetMaximized { id, size } => maximizing.push((id, size)),
-            ClientMessage::SetSize { id, size } => sizing.push((id, size)),
             // Applied in the drain, ahead of this batch's keys, so a key typed
             // right after the change is read with the new layout.
             ClientMessage::SetKeymap { layout, variant } => {
@@ -2086,8 +2090,7 @@ fn drain_client(
             ClientMessage::TrayActivate { .. }
             | ClientMessage::TrayMenuOpen { .. }
             | ClientMessage::TrayMenuClick { .. }
-            | ClientMessage::NotificationClose { .. }
-            | ClientMessage::RefreshRate { .. } => {}
+            | ClientMessage::NotificationClose { .. } => {}
         }
     }
     if focus_changed {
@@ -2113,87 +2116,7 @@ fn drain_client(
         }
     }
 
-    // Maximizing is the client's job: it is told the size and the state, and
-    // redraws itself to fit. The shell only moves the window to the corner.
-    for (id, size) in maximizing {
-        let Some(toplevel) = toplevel_for(state, known, id) else {
-            // An X window is told a size and nothing else. `set_maximized`
-            // exists, but it sets a hint the client reads back; the size is
-            // what actually makes it redraw, and restoring means the size the
-            // browser is showing rather than one the client remembers.
-            if let Some(window) = x11_for_id(state, known, id) {
-                configure_x11(state, &window, size);
-            }
-            continue;
-        };
-        toplevel.with_pending_state(|pending| {
-            // `None` leaves the size to the client, which is how it gets back
-            // to whatever it was before being maximized.
-            pending.size = size.map(|size| state.logical(size).into());
-            if size.is_some() {
-                pending.states.set(xdg_toplevel::State::Maximized);
-            } else {
-                pending.states.unset(xdg_toplevel::State::Maximized);
-            }
-        });
-        toplevel.send_configure();
-    }
-
-    // A resize grip is the same configure, minus the state: the client is told
-    // a size and redraws at it. Maximized comes off, because a window the user
-    // has just dragged to a size of their own is not maximized any more, and a
-    // client left flagged maximized would keep drawing as if it were.
-    for (id, size) in sizing {
-        let Some(toplevel) = toplevel_for(state, known, id) else {
-            if let Some(window) = x11_for_id(state, known, id) {
-                configure_x11(state, &window, Some(size));
-            }
-            continue;
-        };
-        toplevel.with_pending_state(|pending| {
-            pending.size = Some(state.logical(size).into());
-            pending.states.unset(xdg_toplevel::State::Maximized);
-        });
-        toplevel.send_configure();
-    }
-
-    // A browser resize is a monitor changing mode: the output follows it and
-    // windows keep their size, as on any desktop. The browser re-fits the ones
-    // it has maximized or snapped. Only the first report reaches the windows,
-    // which were opened at `WEBLAND_SIZE` for want of anything better.
-    if let Some((size, scale, screen, maximized, framed)) = resize {
-        // Anything outside this is a browser reporting nonsense, not a screen.
-        let rescaled = (0.5..=8.0).contains(&scale) && (scale - state.scale).abs() > f64::EPSILON;
-        if rescaled {
-            state.scale = scale;
-            // Every surface's density in device pixels has changed, including
-            // one whose client ignores the scale and never redraws for it, so
-            // all of them are announced again.
-            state.keyframe = true;
-            for surface in streamed_surfaces(state) {
-                tell_scale(&surface, scale);
-            }
-        }
-        let screen = state.logical(screen);
-        if state.screen != screen || rescaled {
-            state.screen = screen;
-            set_output_mode(&state.output, screen, state.scale);
-            layer_map_for_output(&state.output).arrange();
-        }
-        state.maximized = state.logical(maximized);
-        state.framed = state.logical(framed);
-        let wanted = state.logical(size);
-        if state.size != wanted || rescaled {
-            state.size = wanted;
-            if !state.measured {
-                state.resize_x11();
-                for toplevel in state.xdg_shell_state.toplevel_surfaces() {
-                    state.open(toplevel);
-                }
-            }
-        }
-        state.measured = true;
-    }
+    apply_sizes(state, known, sizes);
 
     // Input goes to the surface the browser raised; before it has raised
     // anything, to whichever surface exists.
@@ -2230,8 +2153,9 @@ fn drain_client(
             keyboard.set_focus(state, Some(focus), SERIAL_COUNTER.next_serial());
         }
     }
+    let mut taken_over = None;
     let mut events = events.into_iter();
-    while let Some(event) = events.next() {
+    while let Some((viewer, event)) = events.next() {
         // X hands a click to whichever X window is on top at that point, and it
         // reads input it already has before the restack the raise asked for:
         // the click that came with a pointer onto another X window went to the
@@ -2241,9 +2165,27 @@ fn drain_client(
             .as_ref()
             .is_some_and(|(_, until)| std::time::Instant::now() < *until)
         {
-            state.held_input.push(event);
+            state.held_input.push((viewer, event));
             state.held_input.extend(events);
             break;
+        }
+        // A press or a key is someone working, not watching: the desktop may
+        // be sized to their screen from here on (see [`viewers`]), once this
+        // input is delivered against the layout they were looking at.
+        if matches!(
+            event,
+            InputEvent::PointerButton {
+                state: Press::Down,
+                ..
+            } | InputEvent::Key {
+                state: Press::Down,
+                ..
+            }
+        ) {
+            let replay = state.viewers.pressed(viewer, std::time::Instant::now());
+            if !replay.is_empty() {
+                taken_over = Some(replay);
+            }
         }
         // The pointer follows the cursor. A motion or a wheel names the
         // surface the browser delivered it to, which is the window under the
@@ -2266,6 +2208,129 @@ fn drain_client(
         if let Some(surface) = surface {
             inject_input(state, pointer, keyboard, &surface, event, now);
         }
+    }
+    if let Some(replay) = taken_over {
+        let mut sizes = Sizes::default();
+        for message in replay {
+            size_request(state, &mut sizes, message);
+        }
+        apply_sizes(state, known, sizes);
+    }
+}
+
+/// What the browser asked the desktop's size to be, in one pass.
+#[derive(Default)]
+struct Sizes {
+    resize: Option<(Size, f64, Size, Size, Size)>,
+    maximizing: Vec<(SurfaceId, Option<Size>)>,
+    sizing: Vec<(SurfaceId, Size)>,
+}
+
+/// Take in one of the messages that size the desktop: `Resize`, `SetMaximized`
+/// and `SetSize` are collected to apply together, the refresh rate is set at
+/// once. Anything else is not one of them and is ignored.
+fn size_request(state: &mut Webland, sizes: &mut Sizes, message: ClientMessage) {
+    match message {
+        ClientMessage::Resize {
+            size,
+            scale,
+            screen,
+            maximized,
+            framed,
+        } => sizes.resize = Some((size, scale, screen, maximized, framed)),
+        ClientMessage::SetMaximized { id, size } => sizes.maximizing.push((id, size)),
+        ClientMessage::SetSize { id, size } => sizes.sizing.push((id, size)),
+        // Outside 30 to 360 Hz is a measurement gone wrong, not a screen.
+        ClientMessage::RefreshRate { millihertz } if (30_000..=360_000).contains(&millihertz) => {
+            state.frame_interval =
+                std::time::Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
+            tracing::info!(millihertz, "browser refresh rate");
+        }
+        _ => {}
+    }
+}
+
+fn apply_sizes(state: &mut Webland, known: &HashMap<ObjectId, Tracked>, sizes: Sizes) {
+    // Maximizing is the client's job: it is told the size and the state, and
+    // redraws itself to fit. The shell only moves the window to the corner.
+    for (id, size) in sizes.maximizing {
+        let Some(toplevel) = toplevel_for(state, known, id) else {
+            // An X window is told a size and nothing else. `set_maximized`
+            // exists, but it sets a hint the client reads back; the size is
+            // what actually makes it redraw, and restoring means the size the
+            // browser is showing rather than one the client remembers.
+            if let Some(window) = x11_for_id(state, known, id) {
+                configure_x11(state, &window, size);
+            }
+            continue;
+        };
+        toplevel.with_pending_state(|pending| {
+            // `None` leaves the size to the client, which is how it gets back
+            // to whatever it was before being maximized.
+            pending.size = size.map(|size| state.logical(size).into());
+            if size.is_some() {
+                pending.states.set(xdg_toplevel::State::Maximized);
+            } else {
+                pending.states.unset(xdg_toplevel::State::Maximized);
+            }
+        });
+        toplevel.send_configure();
+    }
+
+    // A resize grip is the same configure, minus the state: the client is told
+    // a size and redraws at it. Maximized comes off, because a window the user
+    // has just dragged to a size of their own is not maximized any more, and a
+    // client left flagged maximized would keep drawing as if it were.
+    for (id, size) in sizes.sizing {
+        let Some(toplevel) = toplevel_for(state, known, id) else {
+            if let Some(window) = x11_for_id(state, known, id) {
+                configure_x11(state, &window, Some(size));
+            }
+            continue;
+        };
+        toplevel.with_pending_state(|pending| {
+            pending.size = Some(state.logical(size).into());
+            pending.states.unset(xdg_toplevel::State::Maximized);
+        });
+        toplevel.send_configure();
+    }
+
+    // A browser resize is a monitor changing mode: the output follows it and
+    // windows keep their size, as on any desktop. The browser re-fits the ones
+    // it has maximized or snapped. Only the first report reaches the windows,
+    // which were opened at `WEBLAND_SIZE` for want of anything better.
+    if let Some((size, scale, screen, maximized, framed)) = sizes.resize {
+        // Anything outside this is a browser reporting nonsense, not a screen.
+        let rescaled = (0.5..=8.0).contains(&scale) && (scale - state.scale).abs() > f64::EPSILON;
+        if rescaled {
+            state.scale = scale;
+            // Every surface's density in device pixels has changed, including
+            // one whose client ignores the scale and never redraws for it, so
+            // all of them are announced again.
+            state.keyframe = true;
+            for surface in streamed_surfaces(state) {
+                tell_scale(&surface, scale);
+            }
+        }
+        let screen = state.logical(screen);
+        if state.screen != screen || rescaled {
+            state.screen = screen;
+            set_output_mode(&state.output, screen, state.scale);
+            layer_map_for_output(&state.output).arrange();
+        }
+        state.maximized = state.logical(maximized);
+        state.framed = state.logical(framed);
+        let wanted = state.logical(size);
+        if state.size != wanted || rescaled {
+            state.size = wanted;
+            if !state.measured {
+                state.resize_x11();
+                for toplevel in state.xdg_shell_state.toplevel_surfaces() {
+                    state.open(toplevel);
+                }
+            }
+        }
+        state.measured = true;
     }
 }
 
@@ -2810,7 +2875,7 @@ fn tick_frame_callbacks(
 /// is assumed healthy for the lifetime of the window.
 pub fn run_winit(
     on_frame: Option<Box<dyn Fn(ServerMessage)>>,
-    mut poll_client: Option<Box<dyn FnMut() -> Option<ClientMessage>>>,
+    mut poll_client: Option<Box<dyn FnMut() -> Option<FromViewer>>>,
     bus: Option<&spawn::Bus>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut display: Display<Webland> = Display::new()?;
@@ -2882,6 +2947,7 @@ pub fn run_winit(
         requests: Vec::new(),
         x11_restack: None,
         held_input: Vec::new(),
+        viewers: viewers::Viewers::default(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         popup_windows: HashMap::new(),
@@ -3062,7 +3128,7 @@ pub fn run_winit(
 /// client dispatch fails.
 pub fn run_headless(
     on_frame: Option<Box<dyn Fn(ServerMessage)>>,
-    mut poll_client: Option<Box<dyn FnMut() -> Option<ClientMessage>>>,
+    mut poll_client: Option<Box<dyn FnMut() -> Option<FromViewer>>>,
     // Pinged whenever `poll_client` has something, so input is handled the
     // moment it arrives rather than at the next tick.
     wake: Option<PingSource>,
@@ -3201,6 +3267,7 @@ pub fn run_headless(
         requests: Vec::new(),
         x11_restack: None,
         held_input: Vec::new(),
+        viewers: viewers::Viewers::default(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         popup_windows: HashMap::new(),
