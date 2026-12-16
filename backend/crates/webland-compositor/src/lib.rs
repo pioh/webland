@@ -87,6 +87,7 @@ use smithay::input::pointer::{
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, ObjectId,
@@ -97,7 +98,12 @@ use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket, Resource};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
-use smithay::utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{
+    Clock, Logical, Monotonic, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform,
+};
+use smithay::wayland::presentation::{
+    PresentationFeedbackCachedState, PresentationState, Refresh,
+};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::buffer::BufferHandler;
@@ -150,7 +156,8 @@ use smithay::xwayland::{X11Surface, X11Wm, XWaylandClientData};
 use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_fractional_scale, delegate_layer_shell, delegate_output, delegate_pointer_constraints,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_presentation, delegate_primary_selection, delegate_relative_pointer, delegate_seat,
+    delegate_shm,
     delegate_viewporter, delegate_xdg_decoration, delegate_xdg_foreign, delegate_xdg_shell,
     delegate_xwayland_shell,
 };
@@ -201,6 +208,14 @@ pub struct Webland {
     /// as", "Open") are such dialogs: GTK has a connection of its own, and is
     /// given Chrome's window as an exported handle.
     xdg_foreign_state: XdgForeignState,
+    /// `wp_presentation`: when a client's frame went out, and at what refresh.
+    /// Chrome paces its drawing to it; without it, it assumes 60 Hz (see
+    /// [`presented`]).
+    _presentation: PresentationState,
+    /// The clock `wp_presentation` reports in.
+    clock: Clock<Monotonic>,
+    /// Frames reported presented, for `wp_presentation_feedback.presented`.
+    presented: u64,
     /// The window manager for the X server, once it is up. `None` without one,
     /// which is a desktop that runs Wayland clients and no X ones.
     xwm: Option<X11Wm>,
@@ -1545,11 +1560,11 @@ fn set_output_mode(output: &Output, (width, height): (i32, i32), scale: f64, ref
         (f64::from(width) * scale).round() as i32,
         (f64::from(height) * scale).round() as i32,
     );
-    // The refresh of the screens watching ([`apply_refresh`]). A client paces
-    // its drawing to it: Chrome, with no presentation feedback to go by, takes
-    // its frame interval from the output's mode (`GetOutputRefreshInterval` in
-    // its `wayland_frame_manager.cc`), so a fixed 60 Hz held it to 60 frames a
-    // second for a 120 Hz screen too.
+    // The refresh of the screens watching ([`apply_refresh`]), for a client
+    // that paces its drawing to the output's mode. Chrome's current source does
+    // when it has no presentation feedback (`GetOutputRefreshInterval` in its
+    // `wayland_frame_manager.cc`); the feedback is what it goes by first
+    // ([`presented`]).
     let mode = Mode {
         size: (width, height).into(),
         refresh,
@@ -1835,6 +1850,48 @@ fn transient_parent(
         })?
     };
     known.get(&parent.id()).map(|tracked| tracked.id)
+}
+
+/// Tell the clients drawing a surface tree that what they committed has gone
+/// out, at the pace of the screens watching.
+///
+/// Chrome takes the refresh it draws at from this: with no presentation
+/// feedback, the one it makes up for itself carries no interval and it
+/// stays at 60 Hz (`SetFakeFeedback` in its `wayland_frame_manager.cc`), so
+/// a 120 Hz screen got 60 frames a second however the output was described.
+/// "Gone out" is as near to "shown" as the compositor can see: the browser
+/// shows it a decode later.
+fn presented(state: &mut Webland, surface: &WlSurface) {
+    let mut feedback = Vec::new();
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, ()| TraversalAction::DoChildren(()),
+        |_, states, ()| {
+            feedback.append(
+                &mut states
+                    .cached_state
+                    .get::<PresentationFeedbackCachedState>()
+                    .current()
+                    .callbacks,
+            );
+        },
+        |_, _, ()| true,
+    );
+    if feedback.is_empty() {
+        return;
+    }
+    state.presented += 1;
+    let time = std::time::Duration::from(state.clock.now());
+    for callback in feedback {
+        callback.presented(
+            &state.output,
+            time,
+            Refresh::fixed(state.frame_interval),
+            state.presented,
+            wp_presentation_feedback::Kind::empty(),
+        );
+    }
 }
 
 /// Whether window `id` is a dialog of `of`, or a dialog of one of its dialogs:
@@ -3124,6 +3181,7 @@ fn stream_dirty(
             }
         };
         tracked.commits = commits;
+        presented(state, surface);
 
         // Asked every announce rather than once: a client creates its decoration
         // object early, but nothing in the protocol makes it do so before its
@@ -3520,6 +3578,12 @@ pub fn run_winit(
         screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
         xdg_foreign_state: XdgForeignState::new::<Webland>(&dh),
+        _presentation: PresentationState::new::<Webland>(
+            &dh,
+            Clock::<Monotonic>::new().id() as u32,
+        ),
+        clock: Clock::new(),
+        presented: 0,
         xwm: None,
         xdisplay: None,
         xwayland_gone: false,
@@ -3846,6 +3910,12 @@ pub fn run_headless(
         screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
         xdg_foreign_state: XdgForeignState::new::<Webland>(&dh),
+        _presentation: PresentationState::new::<Webland>(
+            &dh,
+            Clock::<Monotonic>::new().id() as u32,
+        ),
+        clock: Clock::new(),
+        presented: 0,
         xwm: None,
         xdisplay: None,
         xwayland_gone: false,
@@ -4024,6 +4094,7 @@ delegate_relative_pointer!(Webland);
 delegate_viewporter!(Webland);
 delegate_fractional_scale!(Webland);
 delegate_xdg_foreign!(Webland);
+delegate_presentation!(Webland);
 
 impl XdgForeignHandler for Webland {
     fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
