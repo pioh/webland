@@ -77,14 +77,10 @@ pub fn install(transport: &Rc<WebSocketTransport>) {
 
     // The side buttons are back and forward, which the browser would act on
     // itself, leaving this page. `pointer` sends them to the window under the
-    // pointer; here they are only kept from the browser.
-    for name in [
-        "pointerdown",
-        "pointerup",
-        "mousedown",
-        "mouseup",
-        "auxclick",
-    ] {
+    // pointer; here they are only kept from the browser. Not on the pointer
+    // events: a cancelled `pointerdown` has no `mousedown` after it, and that
+    // is what `pointer` listens to.
+    for name in ["mousedown", "mouseup", "auxclick"] {
         let listener =
             Closure::<dyn FnMut(web_sys::MouseEvent)>::new(|event: web_sys::MouseEvent| {
                 if matches!(event.button(), 3 | 4) {
