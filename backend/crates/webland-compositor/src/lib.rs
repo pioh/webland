@@ -520,27 +520,31 @@ impl XdgShellHandler for Webland {
     }
 }
 
-/// Webland draws every window's chrome itself, in the browser (see
-/// `frontend/src/desktop`), so clients must not draw their own: a client that
-/// falls back to client-side decorations puts a second titlebar, with a second
-/// set of buttons, inside the one the shell already drew.
+/// Webland draws window chrome itself, in the browser (see
+/// `frontend/src/desktop`), and a client that will go either way is told to
+/// leave it to the shell: one that falls back to client-side decorations puts a
+/// second titlebar, with a second set of buttons, inside the one the shell
+/// already drew.
 ///
-/// A preference is all a client gets to express here. The mode is the
-/// compositor's to choose, and this one has only one answer.
+/// A client that asks to draw its own frame is let, though. Chrome draws its
+/// tab strip, with its own window buttons, where the titlebar goes, and up to
+/// at least version 158 it did so whatever mode it was configured with, so
+/// overruling it only stacked the shell's titlebar on top of Chrome's. The
+/// protocol leaves the choice to the compositor; granting the request gives
+/// the window the look it has on any desktop that lets clients decorate, and
+/// its titlebar gestures arrive as move and maximize requests, which the shell
+/// already answers.
 impl XdgDecorationHandler for Webland {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        self.server_decorated.insert(toplevel.wl_surface().id());
-        Self::decorate_server_side(&toplevel);
+        self.decorate(&toplevel, DecorationMode::ServerSide);
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        self.server_decorated.insert(toplevel.wl_surface().id());
-        Self::decorate_server_side(&toplevel);
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        self.decorate(&toplevel, mode);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.server_decorated.insert(toplevel.wl_surface().id());
-        Self::decorate_server_side(&toplevel);
+        self.decorate(&toplevel, DecorationMode::ServerSide);
     }
 }
 
@@ -565,11 +569,26 @@ impl Webland {
         !self.server_decorated.contains(&surface.id())
     }
 
-    /// Tell a toplevel the compositor is drawing its decorations. Before its
-    /// first commit this rides along with the initial configure instead.
-    fn decorate_server_side(toplevel: &ToplevelSurface) {
+    /// Tell a toplevel who draws its decorations: the client only when it
+    /// asked to. Before its first commit this rides along with the initial
+    /// configure instead.
+    ///
+    /// A maximized window that changes sides gains or loses the shell's
+    /// titlebar, so it is given the room it has now.
+    fn decorate(&mut self, toplevel: &ToplevelSurface, requested: DecorationMode) {
+        let id = toplevel.wl_surface().id();
+        let (mode, changed, room) = if matches!(requested, DecorationMode::ClientSide) {
+            let changed = self.server_decorated.remove(&id);
+            (DecorationMode::ClientSide, changed, self.maximized)
+        } else {
+            let changed = self.server_decorated.insert(id);
+            (DecorationMode::ServerSide, changed, self.framed)
+        };
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(DecorationMode::ServerSide);
+            state.decoration_mode = Some(mode);
+            if changed && state.states.contains(xdg_toplevel::State::Maximized) {
+                state.size = Some(room.into());
+            }
         });
         if toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
@@ -2421,6 +2440,10 @@ struct Tracked {
     anchor: Option<Anchor>,
     /// Where a layer surface was last said to sit, likewise.
     overlay: Option<(i32, i32)>,
+    /// Whether the browser was told to draw this window's titlebar. A client
+    /// that changes who decorates it redraws at the same size when it is not
+    /// maximized, and the browser would keep the chrome it opened with.
+    decorated: Option<bool>,
     /// Whether the surface has an active pointer lock constraint.
     locked: bool,
 }
@@ -2512,6 +2535,7 @@ fn stream_dirty(
                 app_id: None,
                 anchor: None,
                 overlay: None,
+                decorated: None,
                 locked: false,
             }
         });
@@ -2676,7 +2700,8 @@ fn stream_dirty(
         let moved = tracked.anchor != anchor || tracked.overlay != overlay;
         tracked.anchor = anchor;
         tracked.overlay = overlay;
-        let announced = keyframe || resized || moved;
+        let redecorated = tracked.decorated.replace(!decorates_itself) != Some(!decorates_itself);
+        let announced = keyframe || resized || moved || redecorated;
         if announced {
             tracked.size = Some(size);
             emit(ServerMessage::SurfaceCreated(SurfaceCreated {
