@@ -118,6 +118,8 @@ struct State {
     pruned: String,
     /// Windows written down as opened, until their first new title.
     renaming: HashMap<u64, Instant>,
+    /// When the last event was written: see `write`.
+    last_at: u64,
 }
 
 pub struct Audit {
@@ -138,7 +140,7 @@ pub fn audit() -> Option<&'static Audit> {
     AUDIT
         .get_or_init(|| {
             let dir = default_dir()?;
-            if let Err(err) = std::fs::create_dir_all(&dir) {
+            if let Err(err) = private_dir(&dir) {
                 tracing::warn!(%err, dir = %dir.display(), "audit: no directory for the journal");
                 return None;
             }
@@ -168,6 +170,39 @@ pub fn left(identity: &Identity, window: Option<SurfaceId>, agent: bool) {
     if let Some(audit) = audit() {
         audit.left(identity, window, agent);
     }
+}
+
+/// The journal's directory, made if need be, ours and closed to everyone else:
+/// it names people and the windows they had open.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != users::get_current_uid() {
+        return Err(std::io::Error::other("not a directory of our own"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Whether a file name is one of the journal's days: `YYYY-MM-DD.jsonl`.
+fn day_file(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".jsonl")?;
+    let bytes = stem.as_bytes();
+    (bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                *b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        }))
+    .then_some(stem)
 }
 
 fn default_dir() -> Option<PathBuf> {
@@ -426,10 +461,10 @@ impl Audit {
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let stem = name.strip_suffix(".jsonl")?;
-                (stem.len() == 10 && stem.as_bytes()[4] == b'-').then(|| stem.to_owned())
+                day_file(&name).map(str::to_owned)
             })
             .collect();
         days.sort_unstable_by(|a, b| b.cmp(a));
@@ -437,12 +472,18 @@ impl Audit {
     }
 
     fn write(&self, event: &Event) {
-        let Ok(mut line) = serde_json::to_string(event) else {
+        // One writer at a time, so the pruning and the append agree.
+        let mut state = self.lock();
+        // No two events at the same millisecond, so `at` is a cursor that
+        // pages neither skip nor repeat: a page of events and the next one,
+        // `before` the oldest shown, meet exactly.
+        let mut event = event.clone();
+        event.at = event.at.max(state.last_at + 1);
+        state.last_at = event.at;
+        let Ok(mut line) = serde_json::to_string(&event) else {
             return;
         };
         line.push('\n');
-        // One writer at a time, so the pruning and the append agree.
-        let mut state = self.lock();
         let today = day(event.at);
         if state.pruned != today {
             let oldest = day(event.at.saturating_sub(KEEP_DAYS * DAY_MS));
@@ -451,11 +492,8 @@ impl Audit {
             }
             state.pruned.clone_from(&today);
         }
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join(format!("{today}.jsonl")))
-            .and_then(|mut file| file.write_all(line.as_bytes()));
+        let path = self.dir.join(format!("{today}.jsonl"));
+        let appended = open_day(&path).and_then(|mut file| file.write_all(line.as_bytes()));
         if let Err(err) = appended {
             tracing::warn!(%err, "audit: could not write the journal");
         }
@@ -463,13 +501,16 @@ impl Audit {
 
     /// Events from `since` (milliseconds since the epoch) up to, not
     /// including, `before`, newest first, at most `limit` of them.
+    ///
+    /// Reads the files as they are, without holding up the writers: a line
+    /// being written as it is read does not parse and is left out.
     pub fn read(&self, since: u64, before: Option<u64>, limit: usize) -> Vec<Event> {
-        let _state = self.lock();
         let before = before.unwrap_or(u64::MAX);
         let (first, last) = (day(since), day(before.saturating_sub(1)));
         let mut events = Vec::new();
-        // A window's first new title, by window: see [`RENAME_WAIT`].
-        let mut titles: HashMap<u64, (u64, String)> = HashMap::new();
+        // A window's first new titles, by window: see [`RENAME_WAIT`]. Ids
+        // start again when the server does, so an id alone is not a window.
+        let mut titles: HashMap<u64, Vec<(u64, String)>> = HashMap::new();
         for stem in self.days() {
             if stem > last {
                 continue;
@@ -481,7 +522,10 @@ impl Audit {
             for event in lines(&self.dir.join(format!("{stem}.jsonl"))) {
                 if event.kind == TITLED {
                     if let Some(window) = event.window {
-                        titles.insert(window.id, (event.at, window.title));
+                        titles
+                            .entry(window.id)
+                            .or_default()
+                            .push((event.at, window.title));
                     }
                 } else if event.at >= since && event.at < before {
                     found.push(event);
@@ -491,10 +535,14 @@ impl Audit {
             events.extend(found);
         }
         for event in &mut events {
+            let wait = u64::try_from(RENAME_WAIT.as_millis()).unwrap_or(u64::MAX);
             if event.kind == "opened"
                 && let Some(window) = event.window.as_mut()
-                && let Some((at, title)) = titles.get(&window.id)
-                && *at >= event.at
+                && let Some((_, title)) = titles.get(&window.id).and_then(|titles| {
+                    titles
+                        .iter()
+                        .find(|(at, _)| (event.at..=event.at.saturating_add(wait)).contains(at))
+                })
             {
                 window.title.clone_from(title);
             }
@@ -528,12 +576,37 @@ pub async fn get(
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let before = query.before;
     match tokio::task::spawn_blocking(move || audit.read(since, before, limit)).await {
-        Ok(events) => axum::Json(events).into_response(),
+        Ok(events) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(events),
+        )
+            .into_response(),
         Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
+/// A day's file for appending, `0600`, and never one a link points at.
+fn open_day(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 fn lines(path: &Path) -> Vec<Event> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Vec::new();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
@@ -588,6 +661,34 @@ mod tests {
             id: SurfaceId(id),
             title: title.to_owned(),
         }
+    }
+
+    #[test]
+    fn the_journal_is_private_and_reads_only_its_days() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("webland-audit-own-{}", std::process::id()));
+        private_dir(&dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::write(dir.join("2026-12-16.jsonl"), "").unwrap();
+        std::fs::set_permissions(
+            dir.join("2026-12-16.jsonl"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        drop(open_day(&dir.join("2026-12-16.jsonl")).unwrap());
+        assert_eq!(mode(&dir.join("2026-12-16.jsonl")), 0o600);
+        // A link where a day should be is neither written nor read.
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("2026-12-17.jsonl")).unwrap();
+        assert!(open_day(&dir.join("2026-12-17.jsonl")).is_err());
+        assert_eq!(day_file("2026-12-17.jsonl"), Some("2026-12-17"));
+        assert_eq!(day_file("2026-1x-17.jsonl"), None);
+        assert_eq!(day_file("../a/b/c.jsonl"), None);
+        assert_eq!(
+            Audit::new(dir.clone()).days(),
+            vec![String::from("2026-12-16")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -664,6 +765,10 @@ mod tests {
             ]
         );
         assert_eq!(events[2].window.as_ref().unwrap().title, "News");
+        // Every event its own millisecond, so pages meet exactly.
+        let mut at: Vec<u64> = events.iter().map(|event| event.at).collect();
+        at.dedup();
+        assert_eq!(at.len(), events.len());
         // Newest first, and the page before the oldest one shown.
         let newest = audit.read(0, None, 2);
         assert_eq!(newest.len(), 2);
