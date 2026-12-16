@@ -16,6 +16,7 @@ mod notify;
 mod transport;
 mod tray;
 mod wallpaper;
+mod windows;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();

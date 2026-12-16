@@ -35,8 +35,8 @@ pub use smithay;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::io::OwnedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use webland_core::{Rect, Size, SurfaceId};
 use webland_protocol::{
@@ -853,6 +853,84 @@ fn is_menu(state: &Webland, surface: &ObjectId) -> bool {
                     .iter()
                     .any(|child| child.id() == *surface)
             })
+}
+
+/// Another window of the browser `WEBLAND_SPAWN` names, on `url` if there is
+/// one: the program and its arguments, with no shell to read anything into
+/// the address. The server only passes on `http(s)` addresses.
+fn open_browser_window(url: Option<&str>, env: &spawn::Env) {
+    let Some(program) = std::env::var_os("WEBLAND_SPAWN") else {
+        tracing::warn!("asked to open a window, but WEBLAND_SPAWN names no browser");
+        return;
+    };
+    let mut command = env.command(&program);
+    command.arg("--new-window");
+    if let Some(url) = url {
+        command.arg(url);
+    }
+    match spawn::start(&mut command) {
+        Ok(()) => tracing::info!(?url, "opened a browser window"),
+        Err(err) => tracing::warn!(%err, "could not open a browser window"),
+    }
+}
+
+/// A window, as the server lists them for pages that are not the desktop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The id the browser knows it by, which a link to it carries.
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    /// In the browser's pixels, as last sent.
+    pub width: u32,
+    pub height: u32,
+    /// Who is looking at it: see `Viewers::watching`.
+    pub viewers: Vec<String>,
+}
+
+/// The windows as of the compositor's last pass.
+static WINDOWS: Mutex<Vec<WindowInfo>> = Mutex::new(Vec::new());
+
+/// The desktop's windows, with no menus, panels or anything else that hangs
+/// off one, as of the compositor's last pass.
+#[must_use]
+pub fn windows() -> Vec<WindowInfo> {
+    WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Write down what [`windows`] answers with, from what the browser has been
+/// told.
+fn publish_windows(state: &Webland, known: &HashMap<ObjectId, Tracked>) {
+    let list: Vec<WindowInfo> = streamed_surfaces(state)
+        .iter()
+        .filter_map(|surface| {
+            let tracked = known.get(&surface.id())?;
+            if tracked.anchor.is_some()
+                || tracked.overlay.is_some()
+                || is_menu(state, &surface.id())
+            {
+                return None;
+            }
+            let size = tracked.size?;
+            Some(WindowInfo {
+                id: tracked.id.0,
+                title: surface_title(state, surface).unwrap_or_default(),
+                app_id: surface_app_id(state, surface).unwrap_or_default(),
+                width: size.width,
+                height: size.height,
+                viewers: state.viewers.watching(tracked.id),
+            })
+        })
+        .collect();
+    let mut published = WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *published != list {
+        *published = list;
+    }
 }
 
 /// The subsurfaces of a window that reach past its edge.
@@ -2316,9 +2394,27 @@ fn drain_client(
     let mut closing = Vec::new();
     let mut launching = Vec::new();
     let mut running = Vec::new();
+    let mut opening = Vec::new();
     while let Some(incoming) = poll() {
         let (viewer, message) = match incoming {
             FromViewer::Message(viewer, message) => (viewer, message),
+            FromViewer::Joined {
+                viewer,
+                name,
+                window,
+            } => {
+                tracing::info!(viewer, %name, ?window, "viewer joined");
+                state.viewers.joined(viewer, name, window);
+                continue;
+            }
+            FromViewer::Close(id) => {
+                closing.push(id);
+                continue;
+            }
+            FromViewer::Open(url) => {
+                opening.push(url);
+                continue;
+            }
             FromViewer::Left(viewer) => {
                 for message in state.viewers.left(viewer) {
                     size_request(state, &mut sizes, message);
@@ -2367,8 +2463,11 @@ fn drain_client(
             ClientMessage::Clipboard { data } => state.set_browser_clipboard(data),
             ClientMessage::Focus { id } => {
                 // Clicking a menu raises it in the browser and leaves the seat
-                // where it was: see [`is_menu`].
-                if !object_for(known, id).is_some_and(|object| is_menu(state, &object)) {
+                // where it was: see [`is_menu`]. A viewer showing one window
+                // moves the seat to that window and nowhere else: its page
+                // raises every window it hears of, and shows only the one.
+                let own = state.viewers.solo(viewer).is_none_or(|solo| solo == id);
+                if own && !object_for(known, id).is_some_and(|object| is_menu(state, &object)) {
                     state.focus = Some(id);
                     state.viewers.focused(viewer, id);
                     focus_changed = true;
@@ -2386,7 +2485,12 @@ fn drain_client(
                 Ok(rgba) => state.screencopy.fulfill(width, height, &rgba),
                 Err(err) => tracing::warn!(%err, "unreadable screenshot"),
             },
-            ClientMessage::CloseSurface { id } => closing.push(id),
+            // One showing a single window closes that one or nothing.
+            ClientMessage::CloseSurface { id } => {
+                if state.viewers.solo(viewer).is_none_or(|solo| solo == id) {
+                    closing.push(id);
+                }
+            }
             ClientMessage::Launch { id } => launching.push(id),
             ClientMessage::Run { command } => running.push(command),
             // Kept for this viewer and put on the seat with its keys (see
@@ -2420,6 +2524,9 @@ fn drain_client(
     }
     for command in running {
         apps::run(&command, env);
+    }
+    for url in opening {
+        open_browser_window(url.as_deref(), env);
     }
 
     for id in closing {
@@ -3125,6 +3232,7 @@ fn stream_dirty(
         alive
     });
     state.server_decorated.retain(|id| live.contains(id));
+    publish_windows(state, known);
 }
 
 /// The render node to open, for both the dmabuf global and the encoder.

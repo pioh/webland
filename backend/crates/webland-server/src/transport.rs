@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRef, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRef, Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +22,7 @@ use tokio::sync::{broadcast, mpsc};
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use webland_compositor::FromViewer;
+use webland_core::SurfaceId;
 use webland_protocol::{ClientMessage, ServerMessage, decode, encode};
 
 use crate::audio;
@@ -145,10 +146,31 @@ impl FromRef<AppState> for FrameSink {
     }
 }
 
+impl FromRef<AppState> for mpsc::UnboundedSender<FromViewer> {
+    fn from_ref(state: &AppState) -> Self {
+        state.client.clone()
+    }
+}
+
+/// Who is on the other end of a socket, and what it asked to see.
+struct Arrival {
+    identity: Identity,
+    /// The one window it shows, if it asked for one.
+    window: Option<SurfaceId>,
+}
+
+/// What a page asks for when it opens the socket.
+#[derive(serde::Deserialize)]
+struct Opening {
+    /// The one window it shows, when it was opened by a link to that window.
+    window: Option<u64>,
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(identity): Extension<Identity>,
+    Query(opening): Query<Opening>,
     State(state): State<AppState>,
 ) -> Response {
     // Room for a screenshot: a 4K desktop is 33 MB of RGBA before deflate, and
@@ -159,7 +181,10 @@ async fn ws_handler(
             handle_ws(
                 socket,
                 peer,
-                identity,
+                Arrival {
+                    identity,
+                    window: opening.window.map(SurfaceId),
+                },
                 state.sink,
                 state.client,
                 state.tray,
@@ -171,7 +196,7 @@ async fn ws_handler(
 async fn handle_ws(
     socket: WebSocket,
     peer: SocketAddr,
-    identity: Identity,
+    arrival: Arrival,
     sink: FrameSink,
     client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
@@ -234,7 +259,7 @@ async fn handle_ws(
     serve_connection(
         connection,
         peer,
-        identity,
+        arrival,
         sink,
         client_tx,
         tray,
@@ -297,7 +322,7 @@ async fn upgrade(
 async fn serve_connection(
     mut connection: Connection,
     peer: SocketAddr,
-    identity: Identity,
+    arrival: Arrival,
     sink: FrameSink,
     client_tx: mpsc::UnboundedSender<FromViewer>,
     tray: Option<std::sync::Arc<Tray>>,
@@ -307,7 +332,15 @@ async fn serve_connection(
     // size the desktop and send each one's keys where that one clicked.
     static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, "viewer");
+    let Arrival { identity, window } = arrival;
+    tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, ?window, "viewer");
+    // Who it is, and the one window it shows if it asked for one, before
+    // anything it sends: the compositor reads its sizes and keys by that.
+    let _ = client_tx.send(FromViewer::Joined {
+        viewer,
+        name: identity.name.clone(),
+        window,
+    });
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
     // at the end of this task.
@@ -540,6 +573,15 @@ fn routes() -> Router<AppState> {
             "/api/session",
             get(|| async { axum::http::StatusCode::NO_CONTENT }),
         )
+        .route("/api/windows", get(crate::windows::list))
+        .route(
+            "/api/windows/new",
+            axum::routing::post(crate::windows::open),
+        )
+        .route(
+            "/api/windows/{id}/close",
+            axum::routing::post(crate::windows::close),
+        )
 }
 
 /// The built frontend, or nothing where there is none to serve.
@@ -631,9 +673,12 @@ mod tests {
         tokio::spawn(super::serve_connection(
             Connection { outgoing, incoming },
             "127.0.0.1:1".parse().unwrap(),
-            crate::auth::Identity {
-                key: String::from("test"),
-                name: String::from("test"),
+            super::Arrival {
+                identity: crate::auth::Identity {
+                    key: String::from("test"),
+                    name: String::from("test"),
+                },
+                window: None,
             },
             sink.clone(),
             client_tx,
@@ -654,6 +699,11 @@ mod tests {
             state: webland_protocol::Press::Up,
         });
         input.send(key.clone()).unwrap();
+        // Who it is comes first, before anything it sends.
+        assert!(matches!(
+            client_rx.recv().await,
+            Some(webland_compositor::FromViewer::Joined { window: None, .. })
+        ));
         let forwarded =
             tokio::time::timeout(std::time::Duration::from_millis(500), client_rx.recv()).await;
         assert!(matches!(
