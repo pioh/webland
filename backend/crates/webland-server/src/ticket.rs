@@ -13,7 +13,10 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest as _, Sha256};
+use hmac::{Hmac, Mac as _};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// What a valid cookie vouches for.
 #[derive(Debug, PartialEq, Eq)]
@@ -38,44 +41,15 @@ pub fn verify(value: &str, key: &[u8], now: u64) -> Option<Ticket> {
         return None;
     }
     let given = URL_SAFE_NO_PAD.decode(signature).ok()?;
-    let expected = hmac_sha256(key, format!("v1.{payload}").as_bytes());
-    if !same(&given, &expected) {
-        return None;
-    }
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(format!("v1.{payload}").as_bytes());
+    // Compared in constant time by the crate.
+    mac.verify_slice(&given).ok()?;
     let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
     (claims.exp > now).then_some(Ticket {
         key: claims.u,
         name: claims.n,
     })
-}
-
-/// Whether two byte strings are equal, in time that depends only on their
-/// lengths.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// HMAC-SHA256 (RFC 2104): a key longer than a block is hashed first, then
-/// padded to one, and the message is hashed inside the inner pad and that
-/// inside the outer.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut padded = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        padded[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        padded[..key.len()].copy_from_slice(key);
-    }
-    let pad = |byte: u8| padded.map(|k| k ^ byte);
-    let inner = Sha256::new()
-        .chain_update(pad(0x36))
-        .chain_update(message)
-        .finalize();
-    Sha256::new()
-        .chain_update(pad(0x5c))
-        .chain_update(inner)
-        .finalize()
-        .into()
 }
 
 /// A path and query made safe to carry as one query parameter.
@@ -94,6 +68,12 @@ pub fn encode_component(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut mac = HmacSha256::new_from_slice(key).unwrap();
+        mac.update(message);
+        mac.finalize().into_bytes().to_vec()
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().fold(String::new(), |mut out, b| {
