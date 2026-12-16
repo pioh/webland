@@ -244,6 +244,10 @@ pub struct Webland {
     viewers: viewers::Viewers,
     /// Who has the keyboard while more than one person types: see [`keys`].
     keys: keys::KeyLease,
+    /// When the key now on its way through the client went in, and when the
+    /// commit it caused arrived: the stages `RUST_LOG=latency=debug` times.
+    traced_key: Option<std::time::Instant>,
+    traced_commit: Option<std::time::Instant>,
     /// The layout and variant the seat's keymap was built from: see
     /// [`use_keymap`].
     keymap: (String, String),
@@ -302,6 +306,11 @@ impl CompositorHandler for Webland {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        if let Some(key) = self.traced_key.take() {
+            let now = std::time::Instant::now();
+            tracing::debug!(target: "latency", key_to_commit_us = now.duration_since(key).as_micros(), "key → commit");
+            self.traced_commit = Some(now);
+        }
         // This also moves the commit's damage into the surface's renderer
         // state, converted to buffer coordinates, which is where
         // `damage_since` reads it, so nothing else needs doing here.
@@ -1133,6 +1142,9 @@ fn inject_input(
             // `wl_keyboard.repeat_info` it was given.
             if keyboard.pressed_keys().contains(&code) == (press == Press::Down) {
                 return;
+            }
+            if press == Press::Down {
+                state.traced_key.get_or_insert_with(std::time::Instant::now);
             }
             keyboard.input::<(), _>(state, code, to_key_state(press), serial, time, |_, _, _| {
                 FilterResult::Forward
@@ -3030,15 +3042,20 @@ fn stream_dirty(
             None
         };
         let mut pixels = None;
-        let size = match &dmabuf {
-            Some(planes) => planes.size,
-            None => match capture(renderer.as_deref_mut(), surface, state.scale) {
+        let mut captured_us = 0;
+        let size = if let Some(planes) = &dmabuf {
+            planes.size
+        } else {
+            let started = std::time::Instant::now();
+            let captured = capture(renderer.as_deref_mut(), surface, state.scale);
+            captured_us = started.elapsed().as_micros();
+            match captured {
                 Some((size, captured)) if !captured.is_empty() => {
                     pixels = Some(captured);
                     size
                 }
                 _ => continue,
-            },
+            }
         };
         tracked.commits = commits;
 
@@ -3176,13 +3193,25 @@ fn stream_dirty(
         // Damage is empty on the encoded path; the encoder decides for itself
         // what changed, and says so far better than a bounding box can.
         if let Some(encoder) = tracked.encoder.as_mut() {
+            let encoding = std::time::Instant::now();
             let encoded = match (&dmabuf, pixels.as_ref()) {
                 (Some(p), _) => encoder.encode_dmabuf(&p.layout, p.fourcc, p.modifier, announced),
                 (None, Some(bgra)) => encoder.encode(bgra, announced),
                 (None, None) => encode::Encoded::Failed,
             };
+            let encoded_us = encoding.elapsed().as_micros();
             match encoded {
                 encode::Encoded::Packet(payload) => {
+                    if let Some(commit) = state.traced_commit.take() {
+                        tracing::debug!(
+                            target: "latency",
+                            commit_to_send_us = commit.elapsed().as_micros(),
+                            captured_us,
+                            encoded_us,
+                            bytes = payload.len(),
+                            "commit → sent"
+                        );
+                    }
                     emit(ServerMessage::SurfaceFrame(SurfaceFrame {
                         id: tracked.id,
                         codec: Codec::H264,
@@ -3444,6 +3473,8 @@ pub fn run_winit(
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
         keys: keys::KeyLease::default(),
+        traced_key: None,
+        traced_commit: None,
         keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
@@ -3766,6 +3797,8 @@ pub fn run_headless(
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
         keys: keys::KeyLease::default(),
+        traced_key: None,
+        traced_commit: None,
         keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
