@@ -2383,8 +2383,14 @@ fn stream_dirty(
             continue;
         }
         // Prefer the client's own GPU buffer: its dimensions are known without
-        // reading it, so an encodable surface never gets copied at all.
-        let dmabuf = dmabuf_planes(surface);
+        // reading it, so an encodable surface never gets copied at all. Only
+        // VA-API imports one; without it the buffer is read back like any other
+        // and the frame goes to the CPU-fed encoder.
+        let dmabuf = if encode::imports_dmabufs() {
+            dmabuf_planes(surface)
+        } else {
+            None
+        };
         let mut pixels = None;
         let size = match &dmabuf {
             Some(planes) => planes.size,

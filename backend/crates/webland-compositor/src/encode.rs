@@ -18,9 +18,14 @@
 //!   had a GPU buffer to begin with.
 //!
 //! Both converge on `scale_vaapi=nv12 -> h264_vaapi`.
+//!
+//! Where VA-API cannot encode (NVIDIA's VA-API driver only decodes), CPU input
+//! goes to `h264_nvenc` instead: BGRA straight into NVENC, which converts and
+//! encodes on the GPU. There is no zero-copy dmabuf path there.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_int};
+use std::sync::OnceLock;
 
 use ffmpeg_next::ffi::{
     AV_BUFFERSRC_FLAG_KEEP_REF, AV_CODEC_FLAG_LOW_DELAY, AV_HWFRAME_MAP_DIRECT,
@@ -44,6 +49,10 @@ use ffmpeg_next::ffi::{
 /// terminal's bandwidth, and 2 MB at 4K. Only frames that are encoded count, so
 /// an idle surface never reaches it.
 const GOP_FRAMES: i32 = 3600;
+
+/// Whether VA-API can encode on the render node, once [`vaapi_encodes`] has
+/// asked. Spares every new surface a VA-API attempt that is known to fail.
+static VAAPI: OnceLock<bool> = OnceLock::new();
 
 /// What came back from a call to the encoder.
 #[derive(Debug)]
@@ -104,6 +113,9 @@ pub struct Encoder {
     source_width: u32,
     pts: i64,
     input: Input,
+    /// Encoding with NVENC from system memory: no filter graph, the BGRA frame
+    /// goes to the codec as it is.
+    nvenc: bool,
     // Dmabuf input only: the DRM side of the import and the frames it maps through.
     drm_device: *mut AVBufferRef,
     drm_frames: *mut AVBufferRef,
@@ -141,7 +153,8 @@ impl Encoder {
     ///
     /// # Errors
     /// Returns an error if VA-API is unavailable, `h264_vaapi` is missing, or
-    /// the filter graph will not configure, all of which mean "use deflate".
+    /// the filter graph will not configure, and for CPU input NVENC will not
+    /// open either, all of which mean "use deflate".
     pub fn new(
         node: &str,
         width: u32,
@@ -175,7 +188,31 @@ impl Encoder {
             // take these exactly as they are.
             return Err(Error("surface is smaller than a macroblock"));
         }
-        let mut enc = Encoder {
+        let vaapi = if VAAPI.get() == Some(&false) {
+            Err(Error("VA-API cannot encode here"))
+        } else {
+            let mut enc = Self::blank(encoded_width, encoded_height, width, input);
+            // SAFETY: every pointer starts null and `Drop` frees whatever got
+            // set, so an error at any step below still unwinds cleanly.
+            unsafe { enc.build(node, bitrate, format, modifier) }.map(|()| enc)
+        };
+        match vaapi {
+            Err(err) if input == Input::Cpu => {
+                let mut enc = Self::blank(encoded_width, encoded_height, width, input);
+                // SAFETY: as above, on a fresh encoder.
+                unsafe { enc.build_nvenc(bitrate) }.map_err(|nvenc| {
+                    tracing::debug!(vaapi = %err, %nvenc, "neither H.264 encoder opened");
+                    err
+                })?;
+                Ok(enc)
+            }
+            other => other,
+        }
+    }
+
+    /// An encoder with nothing allocated yet.
+    fn blank(width: u32, height: u32, source_width: u32, input: Input) -> Self {
+        Encoder {
             device: std::ptr::null_mut(),
             graph: std::ptr::null_mut(),
             src: std::ptr::null_mut(),
@@ -184,11 +221,12 @@ impl Encoder {
             frame: std::ptr::null_mut(),
             hw_frame: std::ptr::null_mut(),
             packet: std::ptr::null_mut(),
-            width: encoded_width,
-            height: encoded_height,
-            source_width: width,
+            width,
+            height,
+            source_width,
             pts: 0,
             input,
+            nvenc: false,
             drm_device: std::ptr::null_mut(),
             drm_frames: std::ptr::null_mut(),
             vaapi_frames: std::ptr::null_mut(),
@@ -197,11 +235,73 @@ impl Encoder {
             // SAFETY: an all-zero descriptor is a valid empty one; `encode_dmabuf`
             // fills it before anything reads it.
             descriptor: Box::new(unsafe { std::mem::zeroed() }),
-        };
-        // SAFETY: every pointer starts null and `Drop` frees whatever got set,
-        // so an error at any step below still unwinds cleanly.
-        unsafe { enc.build(node, bitrate, format, modifier) }?;
-        Ok(enc)
+        }
+    }
+
+    /// Open `h264_nvenc` on BGRA frames from system memory.
+    ///
+    /// # Safety
+    /// Called once, on a fresh [`Encoder::blank`], before any encoding.
+    unsafe fn build_nvenc(&mut self, bitrate: i64) -> Result<(), Error> {
+        let name = CString::new("h264_nvenc").map_err(|_| Error("bad encoder name"))?;
+        let codec = unsafe { avcodec_find_encoder_by_name(name.as_ptr()) };
+        if codec.is_null() {
+            return Err(Error("ffmpeg has no h264_nvenc encoder"));
+        }
+        self.codec = unsafe { avcodec_alloc_context3(codec) };
+        if self.codec.is_null() {
+            return Err(Error("encoder alloc failed"));
+        }
+        // SAFETY: `self.codec` was just allocated and is ours alone.
+        unsafe {
+            let c = &mut *self.codec;
+            c.width = i32::try_from(self.width).map_err(|_| Error("surface too wide"))?;
+            c.height = i32::try_from(self.height).map_err(|_| Error("surface too tall"))?;
+            c.pix_fmt = AVPixelFormat::AV_PIX_FMT_BGRA;
+            c.time_base = AVRational { num: 1, den: 1000 };
+            c.framerate = AVRational { num: 60, den: 1 };
+            c.bit_rate = bitrate;
+            c.max_b_frames = 0;
+            c.gop_size = GOP_FRAMES;
+            c.flags |= AV_CODEC_FLAG_LOW_DELAY.cast_signed();
+        }
+        // The lowest-latency settings NVENC has, and an I picture asked for by
+        // `pict_type` made an IDR, which is what a joining browser needs.
+        for (key, value) in [
+            ("preset", "p1"),
+            ("tune", "ull"),
+            ("zerolatency", "1"),
+            ("delay", "0"),
+            ("forced-idr", "1"),
+        ] {
+            let key = CString::new(key).map_err(|_| Error("bad option name"))?;
+            let value = CString::new(value).map_err(|_| Error("bad option value"))?;
+            // SAFETY: the context is allocated and not yet open.
+            unsafe {
+                av_opt_set((*self.codec).priv_data, key.as_ptr(), value.as_ptr(), 0);
+            }
+        }
+        if unsafe { avcodec_open2(self.codec, codec, std::ptr::null_mut()) } < 0 {
+            return Err(Error("h264_nvenc will not open"));
+        }
+        self.frame = unsafe { av_frame_alloc() };
+        self.hw_frame = unsafe { av_frame_alloc() };
+        self.packet = unsafe { av_packet_alloc() };
+        if self.frame.is_null() || self.hw_frame.is_null() || self.packet.is_null() {
+            return Err(Error("frame alloc failed"));
+        }
+        // SAFETY: freshly allocated, at the encoder's own dimensions.
+        unsafe {
+            let f = &mut *self.frame;
+            f.format = AVPixelFormat::AV_PIX_FMT_BGRA as c_int;
+            f.width = i32::try_from(self.width).map_err(|_| Error("surface too wide"))?;
+            f.height = i32::try_from(self.height).map_err(|_| Error("surface too tall"))?;
+            if av_frame_get_buffer(self.frame, 0) < 0 {
+                return Err(Error("frame buffer alloc failed"));
+            }
+        }
+        self.nvenc = true;
+        Ok(())
     }
 
     /// # Safety
@@ -652,8 +752,23 @@ impl Encoder {
         self.drain(self.frame, keyframe)
     }
 
-    /// Push one frame through the graph and pull the encoded packet back out.
+    /// Push one frame through the graph (straight to the codec, for NVENC) and
+    /// pull the encoded packet back out.
     fn drain(&mut self, frame: *mut AVFrame, keyframe: bool) -> Encoded {
+        if self.nvenc {
+            // SAFETY: the frame and codec are live for the lifetime of `self`.
+            unsafe {
+                (*frame).pict_type = if keyframe {
+                    AVPictureType::AV_PICTURE_TYPE_I
+                } else {
+                    AVPictureType::AV_PICTURE_TYPE_NONE
+                };
+                if avcodec_send_frame(self.codec, frame) < 0 {
+                    return Encoded::Failed;
+                }
+            }
+            return self.receive();
+        }
         // SAFETY: all four pointers are live for the lifetime of `self`.
         unsafe {
             // KEEP_REF, or the call takes our buffer and leaves the frame
@@ -678,6 +793,14 @@ impl Encoder {
             if avcodec_send_frame(self.codec, self.hw_frame) < 0 {
                 return Encoded::Failed;
             }
+        }
+        self.receive()
+    }
+
+    /// The packet for the frame just sent, if the codec has one yet.
+    fn receive(&mut self) -> Encoded {
+        // SAFETY: the codec and packet are live for the lifetime of `self`.
+        unsafe {
             av_packet_unref(self.packet);
             let got = avcodec_receive_packet(self.codec, self.packet);
             if got < 0 {
@@ -734,7 +857,18 @@ unsafe extern "C" fn no_free(_opaque: *mut std::ffi::c_void, _data: *mut u8) {}
 /// NVIDIA one) opens the device fine and refuses only at the encoder.
 #[must_use]
 pub fn vaapi_encodes(node: &str) -> bool {
-    Encoder::new(node, 64, 64, 1_000_000, Input::Cpu, 0, 0).is_ok()
+    let mut probe = Encoder::blank(64, 64, 64, Input::Cpu);
+    // SAFETY: a fresh encoder, dropped right after.
+    let works = unsafe { probe.build(node, 1_000_000, 0, 0) }.is_ok();
+    let _ = VAAPI.set(works);
+    works
+}
+
+/// Whether a client's dmabuf can be handed to the encoder as it is, which only
+/// VA-API does. True until [`vaapi_encodes`] has said otherwise.
+#[must_use]
+pub fn imports_dmabufs() -> bool {
+    VAAPI.get() != Some(&false)
 }
 
 /// Whether a client buffer in this DRM fourcc can go straight to the encoder.

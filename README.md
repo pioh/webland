@@ -10,7 +10,7 @@ A Wayland compositor that uses a web browser as its screen. Linux applications r
 
 ## Features
 
-- **One stream per window**: each window is its own H.264 stream, encoded on the GPU with VA-API straight from the memory the application drew into, and decoded by the browser with WebCodecs
+- **One stream per window**: each window is its own H.264 stream, encoded on the GPU with VA-API straight from the memory the application drew into, and decoded by the browser with WebCodecs; on NVIDIA, whose VA-API driver only decodes, windows are read back and encoded with NVENC instead
 - **The desktop lives in the browser**: titlebars, a panel, a launcher, four workspaces, Alt+Tab, snapping and resizing are HTML and CSS, so moving, raising or hiding a window sends nothing over the network
 - **Real applications**: GTK, Qt, Electron, terminals, Firefox, Vulkan programs, and X11 programs through XWayland, which Webland starts and manages itself
 - **A session of its own**: a private D-Bus session bus, so single-instance applications open here rather than on the host desktop, with a system tray and desktop notifications served on that bus
@@ -130,7 +130,7 @@ These are saved in the browser, so they are still yours tomorrow and in the next
 
 The host needs:
 
-- Linux with a GPU that can encode H.264 through VA-API (Webland is developed on an AMD card with Mesa's driver)
+- Linux with a GPU that can encode H.264 through VA-API (Webland is developed on an AMD card with Mesa's driver), or an NVIDIA card with an `ffmpeg` built with NVENC
 - `ffmpeg`, for both the encoder libraries and the audio stream
 - `Xwayland`, for X11 applications (without it, Wayland applications still work)
 - `dbus-daemon`, for the session bus, the tray and notifications
