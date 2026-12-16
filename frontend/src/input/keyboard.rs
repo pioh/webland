@@ -44,6 +44,9 @@ extern "C" {
 }
 
 /// Attach the key and blur listeners, and the paste handler they defer into.
+// One listener, wired for both directions; splitting it would scatter the
+// order the checks run in, which is what it is for.
+#[allow(clippy::too_many_lines)]
 pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>, latency: &Rc<Latency>) {
     let pending_paste: Rc<RefCell<Option<PendingPaste>>> = Rc::new(RefCell::new(None));
     wire_paste(transport.clone(), pending_paste.clone());
@@ -111,6 +114,7 @@ pub fn install(scene: &Scene, transport: &Rc<WebSocketTransport>, latency: &Rc<L
                     return;
                 }
                 drop_windows_altgr_control(&transport, &held, &event, press);
+                super::layout::follow(&transport, &scene, &event, press);
                 let Some(keycode) = evdev_key(&event.code()) else {
                     return;
                 };

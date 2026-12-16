@@ -445,6 +445,8 @@ fn send_keymap(transport: &WebSocketTransport, settings: Settings, changed: bool
     if !changed && settings.layout.with_untracked(String::is_empty) {
         return;
     }
+    // What the keys followed is replaced, so the next one says it again.
+    crate::input::forget_followed_layout();
     if let Ok(frame) = encode(&ClientMessage::SetKeymap {
         layout: settings.layout.get_untracked().trim().to_owned(),
         variant: settings.variant.get_untracked().trim().to_owned(),
