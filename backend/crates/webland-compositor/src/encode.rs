@@ -277,17 +277,21 @@ impl Encoder {
             let key = CString::new(key).map_err(|_| Error("bad option name"))?;
             let value = CString::new(value).map_err(|_| Error("bad option value"))?;
             // SAFETY: the context is allocated and not yet open.
-            unsafe {
-                av_opt_set((*self.codec).priv_data, key.as_ptr(), value.as_ptr(), 0);
+            let set =
+                unsafe { av_opt_set((*self.codec).priv_data, key.as_ptr(), value.as_ptr(), 0) };
+            // Still worth encoding without it, so said rather than refused:
+            // an older FFmpeg lacks the newer presets and tunings.
+            if set < 0 {
+                tracing::warn!(?key, ?value, code = set, "h264_nvenc refused an option");
             }
         }
         if unsafe { avcodec_open2(self.codec, codec, std::ptr::null_mut()) } < 0 {
             return Err(Error("h264_nvenc will not open"));
         }
+        // Frames go in from memory: no hardware frame to pull them into.
         self.frame = unsafe { av_frame_alloc() };
-        self.hw_frame = unsafe { av_frame_alloc() };
         self.packet = unsafe { av_packet_alloc() };
-        if self.frame.is_null() || self.hw_frame.is_null() || self.packet.is_null() {
+        if self.frame.is_null() || self.packet.is_null() {
             return Err(Error("frame alloc failed"));
         }
         // SAFETY: freshly allocated, at the encoder's own dimensions.

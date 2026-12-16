@@ -268,7 +268,9 @@ pub struct Webland {
     /// Who has the keyboard while more than one person types: see [`keys`].
     keys: keys::KeyLease,
     /// When the key now on its way through the client went in, and when the
-    /// commit it caused arrived: the stages `RUST_LOG=latency=debug` times.
+    /// commit after it arrived: the stages `RUST_LOG=latency=debug` times.
+    /// Rough by design: the first commit and the first packet of any surface
+    /// after the key, which on a quiet desktop are the ones it caused.
     traced_key: Option<std::time::Instant>,
     traced_commit: Option<std::time::Instant>,
     /// The layout and variant the seat's keymap was built from: see
@@ -904,7 +906,7 @@ fn open_browser_window(url: Option<&str>, env: &spawn::Env) {
         command.arg(url);
     }
     match spawn::start(&mut command) {
-        Ok(()) => tracing::info!(?url, "opened a browser window"),
+        Ok(()) => tracing::info!(with_address = url.is_some(), "opened a browser window"),
         Err(err) => tracing::warn!(%err, "could not open a browser window"),
     }
 }
@@ -2408,11 +2410,10 @@ fn tree_commits(root: &WlSurface) -> Vec<CommitCounter> {
 
 /// Copy a surface's committed dmabuf contents by way of the GPU.
 ///
-/// Limitation: this reads the buffer back to the CPU, which is precisely what
-/// the GPU path exists to avoid; the frame then goes down the same Deflate path as an
-/// shm one. It exists so that advertising the dmabuf global does not black out
-/// every client that takes it up. Deleted when VA-API encodes from the dmabuf
-/// directly, which is the actual gate.
+/// Limitation: this reads the buffer back to the CPU, which is what VA-API's
+/// zero-copy path avoids. It is how a dmabuf client is seen where that path is
+/// not there: the pixels go to NVENC where there is one, and are deflated
+/// where there is no encoder at all.
 fn capture_dmabuf(renderer: &mut GlesRenderer, surface: &WlSurface) -> Option<(Size, Vec<u8>)> {
     let buffer = with_renderer_surface_state(surface, |s| s.buffer().cloned())??;
     let dmabuf = get_dmabuf(&buffer).ok()?;
