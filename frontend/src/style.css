@@ -533,6 +533,16 @@ body {
   pointer-events: none;
 }
 
+/* The notice on a page for one window that has closed carries a link back, so
+   unlike the status it is clicked. */
+.status.closed {
+  pointer-events: auto;
+}
+
+.status.closed a {
+  color: #8ab4f8;
+}
+
 /* A window whose client draws its own titlebar: ours would sit directly above
    the client's, two bars and two sets of buttons for one window. The bar stays
    in the DOM and simply goes away; the shell still owns the frame, the resize

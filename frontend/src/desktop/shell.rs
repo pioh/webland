@@ -13,7 +13,10 @@ use webland_core::{Size, SurfaceId};
 use webland_protocol::{ClientMessage, encode};
 
 use crate::latency::Latency;
-use crate::scene::{CursorArt, Scene, SnapZone, desktop_bounds, pixel_ratio, pixels, whole_blocks};
+use crate::scene::{
+    CursorArt, Scene, SnapZone, WindowState, back_link, desktop_bounds, pixel_ratio, pixels,
+    solo_window, whole_blocks,
+};
 
 use super::chrome::{AltTabModal, ToastContainer};
 use super::connect::connect;
@@ -67,7 +70,22 @@ pub fn Desktop() -> impl IntoView {
     let transport = connect(status, scene.clone());
 
     let windows = scene.windows;
-    let ids = Memo::new(move |_| windows.get().iter().map(|w| w.id).collect::<Vec<_>>());
+    // A page for one window draws that one and what hangs off it; the others
+    // are still known, and sized by whoever shows the whole desktop.
+    let solo = solo_window();
+    let ids = Memo::new(move |_| {
+        windows.with(|all| {
+            all.iter()
+                .filter(|w| solo.is_none_or(|solo| shown_with(all, w.id, solo)))
+                .map(|w| w.id)
+                .collect::<Vec<_>>()
+        })
+    });
+    let closed = Memo::new(move |_| {
+        solo.is_some_and(|solo| {
+            windows.with(|all| !all.is_empty() && !all.iter().any(|w| w.id == solo))
+        })
+    });
     let desktop_ref: NodeRef<Main> = NodeRef::new();
     // Pointer and keyboard forwarding lives on the desktop element and routes by
     // event target, so a window that opens later needs no wiring of its own.
@@ -223,11 +241,50 @@ pub fn Desktop() -> impl IntoView {
             <For each=move || ids.get() key=|id| *id let:id>
                 <Window id=id scene=scene transport=transport />
             </For>
-            <Panel scene=scene transport=transport />
+            {move || {
+                closed.get().then(|| {
+                    let (said, back) = closed_words();
+                    view! {
+                        <p class="status closed">
+                            {said}" "<a href=back_link()>{back}</a>
+                        </p>
+                    }
+                })
+            }}
+            {solo.is_none().then(|| view! { <Panel scene=scene transport=transport /> })}
             <AltTabModal scene=scene transport=transport />
             <ToastContainer scene=scene transport=transport />
         </main>
     }
+}
+
+/// What a page for one window says once that window is gone, in the
+/// browser's language where there is a translation.
+fn closed_words() -> (&'static str, &'static str) {
+    let language = web_sys::window()
+        .and_then(|window| window.navigator().language())
+        .unwrap_or_default();
+    if language.starts_with("ru") {
+        ("Окно закрыто.", "← Назад")
+    } else {
+        ("This window has been closed.", "← Back")
+    }
+}
+
+/// Whether window `id` is `solo` or hangs off it, a menu of a menu of it, say.
+/// The chain is the compositor's to report, and a broken one ends the search.
+fn shown_with(all: &[WindowState], id: u64, solo: u64) -> bool {
+    let mut at = id;
+    for _ in 0..16 {
+        if at == solo {
+            return true;
+        }
+        let Some(parent) = all.iter().find(|w| w.id == at).and_then(|w| w.parent) else {
+            return false;
+        };
+        at = parent.parent.0;
+    }
+    false
 }
 
 /// Where the virtual cursor is drawn, and whether it is drawn at all: not while

@@ -51,6 +51,61 @@ pub fn pixel_ratio() -> f64 {
     if ratio > 0.0 { ratio } else { 1.0 }
 }
 
+/// A parameter of the page's own address, as given.
+fn page_parameter(name: &str) -> Option<String> {
+    let search = web_sys::window()?.location().search().ok()?;
+    search.trim_start_matches('?').split('&').find_map(|pair| {
+        pair.strip_prefix(name)?
+            .strip_prefix('=')
+            .map(str::to_owned)
+    })
+}
+
+/// The one window this page shows, when it was opened by a link to that
+/// window (`?window=<id>`): no panel and no other windows, just that one and
+/// what hangs off it, filling the page.
+#[must_use]
+pub fn solo_window() -> Option<u64> {
+    thread_local! {
+        static SOLO: Option<u64> = page_parameter("window").and_then(|id| id.parse().ok());
+    }
+    SOLO.with(|solo| *solo)
+}
+
+/// Whether this page is an automated viewer (`?viewer=agent`), which takes
+/// the size the people looking at the desktop gave it rather than setting
+/// its own while any of them is connected.
+#[must_use]
+pub fn agent_viewer() -> bool {
+    thread_local! {
+        static AGENT: bool = page_parameter("viewer").as_deref() == Some("agent");
+    }
+    AGENT.with(|agent| *agent)
+}
+
+/// Where to go back to from a page for one window: the page's own `back`
+/// parameter when that is a path on this site, else the page that linked
+/// here if it is on this site, else the desktop.
+#[must_use]
+pub fn back_link() -> String {
+    let on_this_site = |path: &str| path.starts_with('/') && !path.starts_with("//");
+    if let Some(back) = page_parameter("back")
+        .map(|back| js_sys::decode_uri_component(&back).map_or(back, String::from))
+        .filter(|back| on_this_site(back))
+    {
+        return back;
+    }
+    let origin = web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .unwrap_or_default();
+    web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| document.referrer())
+        .and_then(|referrer| referrer.strip_prefix(&origin).map(str::to_owned))
+        .filter(|path| on_this_site(path))
+        .unwrap_or_else(|| String::from("/"))
+}
+
 /// The usable bounds of the desktop viewport in CSS pixels (width, height),
 /// subtracting the panel height.
 #[must_use]
@@ -65,7 +120,10 @@ pub fn desktop_bounds() -> (f64, f64) {
         .as_ref()
         .and_then(web_sys::Window::document)
         .and_then(|document| document.query_selector("#webland-panel").ok().flatten())
-        .map_or(40.0, |p| f64::from(p.client_height()));
+        // A page showing one window has no panel at all.
+        .map_or(if solo_window().is_some() { 0.0 } else { 40.0 }, |p| {
+            f64::from(p.client_height())
+        });
     let height = window
         .as_ref()
         .and_then(|w| w.inner_height().ok())

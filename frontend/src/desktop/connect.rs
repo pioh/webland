@@ -38,7 +38,22 @@ fn backend() -> String {
     let host = location
         .host()
         .unwrap_or_else(|_| String::from("127.0.0.1:3030"));
-    format!("{scheme}://{host}{BACKEND_PATH}")
+    // A page for one window says which, so the compositor lets it size that
+    // window and sends its keys there; an automated viewer says so, so it
+    // follows the people's size instead of setting its own.
+    let mut query = Vec::new();
+    if let Some(id) = crate::scene::solo_window() {
+        query.push(format!("window={id}"));
+    }
+    if crate::scene::agent_viewer() {
+        query.push(String::from("viewer=agent"));
+    }
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", query.join("&"))
+    };
+    format!("{scheme}://{host}{BACKEND_PATH}{query}")
 }
 
 /// Open the transport and wire it to the scene.
