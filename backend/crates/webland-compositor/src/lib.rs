@@ -124,6 +124,7 @@ use smithay::wayland::shell::xdg::decoration::{
     XdgDecorationHandler, XdgDecorationState,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use smithay::wayland::fractional_scale::{
     FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
 };
@@ -150,7 +151,8 @@ use smithay::{
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_fractional_scale, delegate_layer_shell, delegate_output, delegate_pointer_constraints,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
+    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_foreign, delegate_xdg_shell,
+    delegate_xwayland_shell,
 };
 
 /// Set to end the main loop at its next pass.
@@ -194,6 +196,11 @@ pub struct Webland {
     /// The `xwayland_shell_v1` global, which is how `XWayland` tells the
     /// compositor that a `wl_surface` is the one an X window draws into.
     xwayland_shell_state: XWaylandShellState,
+    /// `zxdg_exporter_v2` and `zxdg_importer_v2`: how a dialog from another
+    /// connection names the window it belongs to. Chrome's GTK dialogs ("Save
+    /// as", "Open") are such dialogs: GTK has a connection of its own, and is
+    /// given Chrome's window as an exported handle.
+    xdg_foreign_state: XdgForeignState,
     /// The window manager for the X server, once it is up. `None` without one,
     /// which is a desktop that runs Wayland clients and no X ones.
     xwm: Option<X11Wm>,
@@ -3510,6 +3517,7 @@ pub fn run_winit(
         layer_shell_state: WlrLayerShellState::new::<Webland>(&dh),
         screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
+        xdg_foreign_state: XdgForeignState::new::<Webland>(&dh),
         xwm: None,
         xdisplay: None,
         xwayland_gone: false,
@@ -3835,6 +3843,7 @@ pub fn run_headless(
         layer_shell_state: WlrLayerShellState::new::<Webland>(&dh),
         screencopy: screencopy::Screencopy::default(),
         xwayland_shell_state: XWaylandShellState::new::<Webland>(&dh),
+        xdg_foreign_state: XdgForeignState::new::<Webland>(&dh),
         xwm: None,
         xdisplay: None,
         xwayland_gone: false,
@@ -4012,6 +4021,13 @@ delegate_pointer_constraints!(Webland);
 delegate_relative_pointer!(Webland);
 delegate_viewporter!(Webland);
 delegate_fractional_scale!(Webland);
+delegate_xdg_foreign!(Webland);
+
+impl XdgForeignHandler for Webland {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
+    }
+}
 
 impl FractionalScaleHandler for Webland {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
