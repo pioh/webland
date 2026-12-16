@@ -78,7 +78,7 @@ use smithay::input::keyboard::{FilterResult, KeyboardHandle, XkbConfig};
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
     WindowSurfaceType, find_popup_root_surface, layer_map_for_output,
-    utils::under_from_surface_tree,
+    utils::{bbox_from_surface_tree, under_from_surface_tree},
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, Focus, MotionEvent, PointerHandle,
@@ -96,7 +96,7 @@ use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
 use smithay::reexports::wayland_server::{Client, Display, ListeningSocket, Resource};
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
+use smithay::utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::buffer::BufferHandler;
@@ -114,9 +114,10 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::primary_selection::{
     set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
+use smithay::wayland::compositor::SubsurfaceCachedState;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-    XdgShellState,
+    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XDG_TOPLEVEL_ROLE,
+    XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shell::xdg::decoration::{
     XdgDecorationHandler, XdgDecorationState,
@@ -843,6 +844,60 @@ fn is_menu(state: &Webland, surface: &ObjectId) -> bool {
             window.is_override_redirect()
                 && window.wl_surface().map(|s| s.id()).as_ref() == Some(surface)
         })
+        || state
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .any(|toplevel| {
+                overhanging(toplevel.wl_surface())
+                    .iter()
+                    .any(|child| child.id() == *surface)
+            })
+}
+
+/// The subsurfaces of a window that reach past its edge.
+///
+/// Chrome draws its profile and extension menus as subsurfaces of the browser
+/// window, placed to fit the screen as Chrome knows it, and in a window smaller
+/// than the screen they hang out of the window. Composited into the window's
+/// picture, which is cut to the window, the overhang was lost: a menu with its
+/// last items missing. These are streamed on their own instead, anchored to the
+/// window as a popup is, and the browser draws them over the window and past
+/// its edge.
+///
+/// Only a toplevel's own children, each with everything on it; a popup's
+/// subsurfaces stay in the popup's picture.
+fn overhanging(root: &WlSurface) -> Vec<WlSurface> {
+    if smithay::wayland::compositor::get_role(root) != Some(XDG_TOPLEVEL_ROLE) {
+        return Vec::new();
+    }
+    let Some(window) = window_geometry(root) else {
+        return Vec::new();
+    };
+    get_children(root)
+        .into_iter()
+        .filter(|child| {
+            let reach = bbox_from_surface_tree(child, subsurface_location(child));
+            !reach.is_empty() && !window.contains_rect(reach)
+        })
+        .collect()
+}
+
+/// Where a subsurface sits in its parent's coordinates.
+fn subsurface_location(surface: &WlSurface) -> Point<i32, Logical> {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SubsurfaceCachedState>()
+            .current()
+            .location
+    })
+}
+
+/// The window an overhanging subsurface hangs from (see [`overhanging`]).
+fn overhang_root(surface: &WlSurface) -> Option<WlSurface> {
+    let parent = smithay::wayland::compositor::get_parent(surface)?;
+    overhanging(&parent).contains(surface).then_some(parent)
 }
 
 /// Inject one browser-originated input event into the seat, targeting `surface`.
@@ -1622,6 +1677,17 @@ fn popup_anchor(
     // In the browser's device pixels, which is what it places windows in.
     #[allow(clippy::cast_possible_truncation)]
     let device = |logical: i32| (f64::from(logical) * state.scale).round() as i32;
+    // A subsurface that hangs out of its window hangs from the window's corner.
+    if let Some(root) = overhang_root(surface) {
+        let parent = known.get(&root.id())?.id;
+        let window = window_geometry(&root)?;
+        let at = subsurface_location(surface);
+        return Some(Anchor {
+            parent,
+            x: device(at.x - window.loc.x),
+            y: device(at.y - window.loc.y),
+        });
+    }
     let Some(popup) = state
         .popups
         .iter()
@@ -1927,15 +1993,13 @@ fn capture_tree(
         return None;
     }
 
-    let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        render_elements_from_surface_tree(
-            renderer,
-            surface,
-            (device(-geometry.loc.x), device(-geometry.loc.y)),
-            scale,
-            1.0,
-            Kind::Unspecified,
-        );
+    let elements = tree_elements(
+        renderer,
+        surface,
+        (device(-geometry.loc.x), device(-geometry.loc.y)),
+        scale,
+        &overhanging(surface),
+    );
 
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Argb8888, (width, height).into())
@@ -1968,18 +2032,94 @@ fn capture_tree(
     Some((size, renderer.map_texture(&mapping).ok()?.to_vec()))
 }
 
+/// The render elements of a surface tree, as `render_elements_from_surface_tree`
+/// makes them, leaving out the subsurfaces in `apart` and everything on them.
+fn tree_elements(
+    renderer: &mut GlesRenderer,
+    root: &WlSurface,
+    location: (i32, i32),
+    scale: f64,
+    apart: &[WlSurface],
+) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+    if apart.is_empty() {
+        return render_elements_from_surface_tree(
+            renderer,
+            root,
+            location,
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+    }
+    let scale = smithay::utils::Scale::from(scale);
+    // A surface's own offset, read here rather than through
+    // `with_renderer_surface_state`, which would take the lock the traversal
+    // already holds.
+    let offset = |states: &smithay::wayland::compositor::SurfaceData| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|data| data.lock().ok()?.view())
+            .map(|view| view.offset.to_f64().to_physical(scale))
+    };
+    let mut elements = Vec::new();
+    with_surface_tree_downward(
+        root,
+        Point::<i32, Physical>::from(location).to_f64(),
+        |surface, states, location| match offset(states) {
+            Some(offset) if !apart.contains(surface) => {
+                TraversalAction::DoChildren(*location + offset)
+            }
+            _ => TraversalAction::SkipChildren,
+        },
+        |surface, states, location| {
+            if apart.contains(surface) {
+                return;
+            }
+            let Some(offset) = offset(states) else {
+                return;
+            };
+            match WaylandSurfaceRenderElement::from_surface(
+                renderer,
+                surface,
+                states,
+                *location + offset,
+                1.0,
+                Kind::Unspecified,
+            ) {
+                Ok(Some(element)) => elements.push(element),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(%err, "could not import a surface"),
+            }
+        },
+        |_, _, _| true,
+    );
+    elements
+}
+
 /// Every commit counter in a surface tree.
 ///
 /// A desynchronised subsurface, which is how a decorated client draws its next
 /// frame, commits without touching the toplevel, so watching the toplevel's own
 /// counter would freeze the window on whatever it showed first.
 fn tree_commits(root: &WlSurface) -> Vec<CommitCounter> {
+    // Streamed on their own, so their frames are not the window's.
+    let apart = overhanging(root);
     let mut commits = Vec::new();
     with_surface_tree_downward(
         root,
         (),
-        |_, _, &()| TraversalAction::DoChildren(()),
-        |_, states, &()| {
+        |surface, _, &()| {
+            if apart.contains(surface) {
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |surface, states, &()| {
+            if apart.contains(surface) {
+                return;
+            }
             // Read the state here rather than through `with_renderer_surface_state`:
             // that re-enters the lock this traversal already holds, and deadlocks.
             if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>()
@@ -2958,6 +3098,9 @@ fn streamed_surfaces(state: &Webland) -> Vec<WlSurface> {
         .iter()
         .map(|toplevel| toplevel.wl_surface().clone())
         .collect();
+    // After their windows, which have to be known to the browser first.
+    let overhangs: Vec<WlSurface> = surfaces.iter().flat_map(overhanging).collect();
+    surfaces.extend(overhangs);
     surfaces.extend(state.popups.iter().map(|popup| popup.wl_surface().clone()));
     // An X window is a window like any other once it has a surface: captured,
     // encoded and paced down the same path. Everything above it differs, it is
