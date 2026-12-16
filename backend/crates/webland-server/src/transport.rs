@@ -537,10 +537,18 @@ pub fn spawn_server(
                     let mut heard = sink.subscribe();
                     tokio::spawn(async move {
                         loop {
-                            match heard.recv().await {
-                                Ok(message) => audit.observe(&message),
-                                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                                Err(broadcast::error::RecvError::Closed) => return,
+                            // Woken now and then with nothing heard, so a
+                            // window with no title is not kept waiting.
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(250),
+                                heard.recv(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(message)) => audit.observe(&message),
+                                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                                Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                                Err(_) => audit.tick(),
                             }
                         }
                     });

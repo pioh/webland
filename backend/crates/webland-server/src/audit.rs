@@ -21,6 +21,9 @@ use webland_protocol::ServerMessage;
 
 use crate::auth::Identity;
 
+/// The journal's own note of a window's first new title, never served.
+const TITLED: &str = "titled";
+
 /// How many days of the journal are kept.
 const KEEP_DAYS: u64 = 90;
 
@@ -35,7 +38,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a new window waits for its title before it is written down
 /// without one.
-const TITLE_WAIT: Duration = Duration::from_secs(3);
+const TITLE_WAIT: Duration = Duration::from_secs(1);
+
+/// How long after it opened a window's first new title is taken for the one
+/// it opened with. Chrome names a new window "Untitled" until its page has
+/// loaded, which takes longer than an event should wait.
+const RENAME_WAIT: Duration = Duration::from_secs(30);
 
 /// Windows that appear this soon after the server starts were there before
 /// it: the applications it starts, putting their windows back.
@@ -108,6 +116,8 @@ struct State {
     open: HashMap<u64, String>,
     /// The day old files were last looked for.
     pruned: String,
+    /// Windows written down as opened, until their first new title.
+    renaming: HashMap<u64, Instant>,
 }
 
 pub struct Audit {
@@ -292,13 +302,33 @@ impl Audit {
                 }
                 ServerMessage::SurfaceTitle { id, title } => {
                     if let Some(open) = state.open.get_mut(&id.0) {
+                        let renamed = open != title && !title.is_empty();
                         open.clone_from(title);
+                        if renamed
+                            && let Some(since) = state.renaming.remove(&id.0)
+                            && since.elapsed() < RENAME_WAIT
+                        {
+                            // Not an event of its own: `read` puts the title
+                            // on the window's `opened` and leaves this out.
+                            written.push(Event {
+                                at: now_ms(),
+                                kind: String::from(TITLED),
+                                who: None,
+                                agent: false,
+                                window: Some(Window {
+                                    id: id.0,
+                                    title: title.clone(),
+                                }),
+                                via: String::from("app"),
+                            });
+                        }
                     } else if let Some(opening) = state.announced.remove(&id.0) {
                         written.push(self.opened(&mut state, id.0, title.clone(), opening));
                     }
                 }
                 ServerMessage::SurfaceDestroyed { id } => {
                     let id = id.0;
+                    state.renaming.remove(&id);
                     let opening = state.announced.remove(&id);
                     let title = match (state.open.remove(&id), opening) {
                         (Some(title), _) => Some(title),
@@ -327,26 +357,43 @@ impl Audit {
                 }
                 _ => {}
             }
-            // Windows that never got a title are written down without one.
-            let late: Vec<u64> = state
-                .announced
-                .iter()
-                .filter(|(_, opening)| opening.since.elapsed() >= TITLE_WAIT)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in late {
-                if let Some(opening) = state.announced.remove(&id) {
-                    written.push(self.opened(&mut state, id, String::new(), opening));
-                }
-            }
+            written.extend(self.untitled(&mut state));
         }
         for event in &written {
             self.write(event);
         }
     }
 
+    /// Write down the windows that have waited [`TITLE_WAIT`] for a title
+    /// without one; called often enough when nothing else is happening.
+    pub fn tick(&self) {
+        let written = self.untitled(&mut self.lock());
+        for event in &written {
+            self.write(event);
+        }
+    }
+
+    fn untitled(&self, state: &mut State) -> Vec<Event> {
+        let late: Vec<u64> = state
+            .announced
+            .iter()
+            .filter(|(_, opening)| opening.since.elapsed() >= TITLE_WAIT)
+            .map(|(id, _)| *id)
+            .collect();
+        late.into_iter()
+            .filter_map(|id| {
+                let opening = state.announced.remove(&id)?;
+                Some(self.opened(state, id, String::new(), opening))
+            })
+            .collect()
+    }
+
     fn opened(&self, state: &mut State, id: u64, title: String, opening: Opening) -> Event {
         state.open.insert(id, title.clone());
+        state
+            .renaming
+            .retain(|_, since| since.elapsed() < RENAME_WAIT);
+        state.renaming.insert(id, Instant::now());
         let starting = opening.since.duration_since(self.started) < STARTING;
         let via = match &opening.asked {
             Some(asked) => asked.via,
@@ -421,6 +468,8 @@ impl Audit {
         let before = before.unwrap_or(u64::MAX);
         let (first, last) = (day(since), day(before.saturating_sub(1)));
         let mut events = Vec::new();
+        // A window's first new title, by window: see [`RENAME_WAIT`].
+        let mut titles: HashMap<u64, (u64, String)> = HashMap::new();
         for stem in self.days() {
             if stem > last {
                 continue;
@@ -428,12 +477,27 @@ impl Audit {
             if stem < first || events.len() >= limit {
                 break;
             }
-            let mut found: Vec<Event> = lines(&self.dir.join(format!("{stem}.jsonl")))
-                .into_iter()
-                .filter(|event| event.at >= since && event.at < before)
-                .collect();
+            let mut found = Vec::new();
+            for event in lines(&self.dir.join(format!("{stem}.jsonl"))) {
+                if event.kind == TITLED {
+                    if let Some(window) = event.window {
+                        titles.insert(window.id, (event.at, window.title));
+                    }
+                } else if event.at >= since && event.at < before {
+                    found.push(event);
+                }
+            }
             found.reverse();
             events.extend(found);
+        }
+        for event in &mut events {
+            if event.kind == "opened"
+                && let Some(window) = event.window.as_mut()
+                && let Some((at, title)) = titles.get(&window.id)
+                && *at >= event.at
+            {
+                window.title.clone_from(title);
+            }
         }
         events.sort_by_key(|event| std::cmp::Reverse(event.at));
         events.truncate(limit);
@@ -563,7 +627,9 @@ mod tests {
         // Asked for, then announced, then announced again for a new page.
         audit.asked_open(&ann, false, "api");
         audit.observe(&created(2, None));
+        audit.observe(&title(2, "Untitled"));
         audit.observe(&title(2, "News"));
+        audit.observe(&title(2, "News, later"));
         audit.observe(&created(2, None));
         // A menu is not a window.
         audit.observe(&created(3, Some(2)));
