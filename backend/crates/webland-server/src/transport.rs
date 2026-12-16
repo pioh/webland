@@ -77,6 +77,10 @@ impl FrameSink {
 
 const OUTGOING_CAPACITY: usize = 64;
 
+/// How often a browser's socket is pinged: well inside the hour a reverse
+/// proxy waits on a silent upstream before closing it.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long a browser may sit with its queue full before it is given up on.
 ///
 /// Dropping it the moment the queue filled cost a link that merely hiccupped
@@ -176,18 +180,29 @@ async fn handle_ws(
     let (in_tx, in_rx) = mpsc::unbounded_channel::<ClientMessage>();
 
     tokio::spawn(async move {
-        while let Some(message) = out_rx.recv().await {
-            match encode(&message) {
-                Ok(bytes) => {
-                    if writer
-                        .send(AxumWsMessage::Binary(bytes.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
+        // A quiet desktop sends nothing for as long as nothing moves, and a
+        // proxy in front of us takes a silent upstream for a dead one: nginx
+        // closes it after `proxy_read_timeout`. A ping now and then is traffic
+        // from our side, and the browser answers it without the page knowing.
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let sent = tokio::select! {
+                message = out_rx.recv() => {
+                    let Some(message) = message else { break };
+                    match encode(&message) {
+                        Ok(bytes) => writer.send(AxumWsMessage::Binary(bytes.into())).await,
+                        Err(err) => {
+                            tracing::error!(%err, "failed to encode outgoing frame");
+                            continue;
+                        }
                     }
                 }
-                Err(err) => tracing::error!(%err, "failed to encode outgoing frame"),
+                _ = ping.tick() => writer.send(AxumWsMessage::Ping(Vec::new().into())).await,
+            };
+            if sent.is_err() {
+                break;
             }
         }
     });
