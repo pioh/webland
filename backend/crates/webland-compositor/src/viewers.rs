@@ -18,6 +18,14 @@
 //! window. While it is there, nobody else sizes its window either. Its keys go
 //! to its window, and its clicks cannot move the seat anywhere else.
 //!
+//! An automated viewer, an agent's headless browser, says so when it connects,
+//! and while any person is connected it sizes nothing: not the desktop, not a
+//! window it shows on its own, not the frame rate. It takes the size the
+//! people gave the desktop and follows it as they change it, so an agent
+//! joining does not make a person's windows jump, and pressing never hands it
+//! the desktop. It sizes the desktop only when nobody but agents is there, and
+//! the first person to connect takes the size over at once.
+//!
 //! The keyboard is the same story with the focus: there is one seat, and keys
 //! go wherever the browser that clicked last put it. Each viewer's own last
 //! choice is kept, so its keys go to the window it shows as focused. Likewise
@@ -47,6 +55,8 @@ pub enum FromViewer {
         viewer: Viewer,
         name: String,
         window: Option<SurfaceId>,
+        /// An automated viewer rather than a person: see the module docs.
+        agent: bool,
     },
     /// The connection closed.
     Left(Viewer),
@@ -82,6 +92,8 @@ struct Seen {
     name: String,
     /// The one window it shows, if it asked for one.
     solo: Option<SurfaceId>,
+    /// An agent rather than a person.
+    agent: bool,
 }
 
 impl Seen {
@@ -95,39 +107,76 @@ impl Seen {
             keymap: None,
             name: String::new(),
             solo: None,
+            agent: false,
         }
     }
 }
 
 impl Viewers {
     fn seen(&mut self, viewer: Viewer) -> &mut Seen {
-        let seen = self.each.entry(viewer).or_insert_with(|| {
+        if !self.each.contains_key(&viewer) {
             self.present.push(viewer);
-            Seen::new()
-        });
-        // One that shows a single window never sizes the desktop.
-        if self.sizer.is_none() && seen.solo.is_none() {
-            self.sizer = Some(viewer);
+            self.each.insert(viewer, Seen::new());
+            self.choose_sizer();
         }
-        seen
+        self.each.entry(viewer).or_insert_with(Seen::new)
     }
 
     /// A viewer connected. One that asked for a single window is focused on it
-    /// from the start: its keys go there before it has clicked anything.
-    pub(crate) fn joined(&mut self, viewer: Viewer, name: String, window: Option<SurfaceId>) {
-        // Not through `seen`, which would make it the sizer before it said
-        // it shows one window.
+    /// from the start: its keys go there before it has clicked anything. A
+    /// person takes the desktop's size over from an agent at once.
+    pub(crate) fn joined(
+        &mut self,
+        viewer: Viewer,
+        name: String,
+        window: Option<SurfaceId>,
+        agent: bool,
+    ) {
+        // Not through `seen`, which would choose the sizer before this one
+        // said what it is.
         let seen = self.each.entry(viewer).or_insert_with(|| {
             self.present.push(viewer);
             Seen::new()
         });
         seen.name = name;
         seen.solo = window;
+        seen.agent = agent;
         if window.is_some() {
             seen.focus = window;
-        } else if self.sizer.is_none() {
-            self.sizer = Some(viewer);
         }
+        self.choose_sizer();
+    }
+
+    /// Whether any person, rather than only agents, is connected.
+    fn people(&self) -> bool {
+        self.each.values().any(|seen| !seen.agent)
+    }
+
+    /// Whether this viewer may size the desktop: not one showing a single
+    /// window, and not an agent while a person is here.
+    fn may_size(&self, viewer: Viewer) -> bool {
+        self.each
+            .get(&viewer)
+            .is_some_and(|seen| seen.solo.is_none() && (!seen.agent || !self.people()))
+    }
+
+    /// Keep the sizer if it still may size, or else pick the oldest viewer
+    /// who may, a person before an agent. True when it changed.
+    fn choose_sizer(&mut self) -> bool {
+        if self.sizer.is_some_and(|sizer| self.may_size(sizer)) {
+            return false;
+        }
+        let next = self
+            .present
+            .iter()
+            .copied()
+            .find(|&viewer| self.may_size(viewer));
+        let changed = next != self.sizer;
+        if changed {
+            tracing::info!(from = ?self.sizer, to = ?next, "the desktop is sized to another viewer");
+        }
+        self.sizer = next;
+        changed
     }
 
     /// The window this viewer shows on its own, if it asked for one.
@@ -135,12 +184,14 @@ impl Viewers {
         self.each.get(&viewer)?.solo
     }
 
-    /// The viewer showing this window on its own, the first if several are.
+    /// The viewer showing this window on its own, the first if several are;
+    /// never an agent while a person is here.
     fn owner(&self, id: SurfaceId) -> Option<Viewer> {
+        let people = self.people();
         self.present.iter().copied().find(|viewer| {
             self.each
                 .get(viewer)
-                .is_some_and(|seen| seen.solo == Some(id))
+                .is_some_and(|seen| seen.solo == Some(id) && (!seen.agent || !people))
         })
     }
 
@@ -178,8 +229,8 @@ impl Viewers {
             ClientMessage::SetMaximized { id, .. } | ClientMessage::SetSize { id, .. } => {
                 seen.windows.retain(|(window, _)| window != id);
                 seen.windows.push((*id, message.clone()));
-                if let Some(solo) = solo {
-                    return solo == *id;
+                if solo.is_some() {
+                    return owner == Some(viewer);
                 }
                 if owner.is_some() {
                     return false;
@@ -216,9 +267,8 @@ impl Viewers {
             .sizer
             .and_then(|sizer| self.each.get(&sizer))
             .is_some_and(|sizer| now.saturating_duration_since(sizer.active) < IDLE);
-        let seen = self.seen(viewer);
-        seen.active = now;
-        if seen.solo.is_some() || self.sizer == Some(viewer) || busy {
+        self.seen(viewer).active = now;
+        if !self.may_size(viewer) || self.sizer == Some(viewer) || busy {
             return Vec::new();
         }
         self.sizer = Some(viewer);
@@ -234,26 +284,22 @@ impl Viewers {
     pub(crate) fn left(&mut self, viewer: Viewer) -> Vec<ClientMessage> {
         self.present.retain(|&v| v != viewer);
         let gone = self.each.remove(&viewer);
-        if let Some(window) = gone.and_then(|seen| seen.solo) {
-            if self.owner(window).is_some() {
-                return Vec::new();
-            }
-            return self
-                .sizer
-                .and_then(|sizer| self.each.get(&sizer))
-                .and_then(|seen| seen.windows.iter().find(|(id, _)| *id == window))
-                .map_or_default(|(_, message)| vec![message.clone()]);
+        let mut apply = Vec::new();
+        if let Some(window) = gone.and_then(|seen| seen.solo)
+            && self.owner(window).is_none()
+        {
+            apply.extend(
+                self.sizer
+                    .and_then(|sizer| self.each.get(&sizer))
+                    .and_then(|seen| seen.windows.iter().find(|(id, _)| *id == window))
+                    .map(|(_, message)| message.clone()),
+            );
         }
-        if self.sizer != Some(viewer) {
-            return Vec::new();
+        if self.choose_sizer() {
+            tracing::info!(viewer, next = ?self.sizer, "the viewer sizing the desktop left");
+            apply.extend(self.sizer.map_or_default(|next| self.replay(next)));
         }
-        self.sizer = self
-            .present
-            .iter()
-            .copied()
-            .find(|next| self.each.get(next).is_some_and(|seen| seen.solo.is_none()));
-        tracing::info!(viewer, next = ?self.sizer, "the viewer sizing the desktop left");
-        self.sizer.map_or_default(|next| self.replay(next))
+        apply
     }
 
     /// What a viewer that has just taken over sizing asked for, except for
@@ -304,9 +350,9 @@ mod tests {
     #[test]
     fn a_viewer_of_one_window_sizes_that_window_and_nothing_else() {
         let mut viewers = Viewers::default();
-        viewers.joined(1, String::from("Owner"), None);
+        viewers.joined(1, String::from("Owner"), None, false);
         assert!(viewers.sizes(1, &resize(1920)));
-        viewers.joined(2, String::from("Helper"), Some(SurfaceId(7)));
+        viewers.joined(2, String::from("Helper"), Some(SurfaceId(7)), false);
         // Not the desktop, not another window; its own, yes.
         assert!(!viewers.sizes(2, &resize(800)));
         assert!(!viewers.sizes(2, &maximize(8, 800)));
@@ -329,10 +375,60 @@ mod tests {
     #[test]
     fn a_viewer_of_one_window_never_sizes_the_desktop_even_first() {
         let mut viewers = Viewers::default();
-        viewers.joined(1, String::from("Helper"), Some(SurfaceId(7)));
+        viewers.joined(1, String::from("Helper"), Some(SurfaceId(7)), false);
         assert!(!viewers.sizes(1, &resize(800)));
-        viewers.joined(2, String::from("Owner"), None);
+        viewers.joined(2, String::from("Owner"), None, false);
         assert!(viewers.sizes(2, &resize(1920)));
+    }
+
+    fn refresh(millihertz: u32) -> ClientMessage {
+        ClientMessage::RefreshRate { millihertz }
+    }
+
+    #[test]
+    fn an_agent_follows_the_people_and_sizes_nothing() {
+        let mut viewers = Viewers::default();
+        viewers.joined(1, String::from("Person"), None, false);
+        assert!(viewers.sizes(1, &resize(1920)));
+        assert!(viewers.sizes(1, &refresh(120_000)));
+        viewers.joined(2, String::from("agent"), None, true);
+        // Not the desktop, not a window, not the frame rate.
+        assert!(!viewers.sizes(2, &resize(800)));
+        assert!(!viewers.sizes(2, &maximize(7, 800)));
+        assert!(!viewers.sizes(2, &refresh(60_000)));
+        // Pressing does not take it over, however long the person idles.
+        let later = Instant::now() + IDLE + Duration::from_secs(1);
+        assert_eq!(viewers.pressed(2, later), NOTHING);
+        // The person resizes, and goes on sizing.
+        assert!(viewers.sizes(1, &resize(1600)));
+        // With nobody else left, the agent may size, starting with what it
+        // asked for.
+        assert_eq!(
+            viewers.left(1),
+            vec![resize(800), refresh(60_000), maximize(7, 800)]
+        );
+        assert!(viewers.sizes(2, &resize(1024)));
+    }
+
+    #[test]
+    fn a_person_takes_the_size_from_an_agent_at_once() {
+        let mut viewers = Viewers::default();
+        viewers.joined(1, String::from("agent"), None, true);
+        assert!(viewers.sizes(1, &resize(800)));
+        viewers.joined(2, String::from("Person"), None, false);
+        assert!(!viewers.sizes(1, &resize(800)));
+        assert!(viewers.sizes(2, &resize(1920)));
+    }
+
+    #[test]
+    fn an_agent_on_one_window_leaves_it_to_the_people() {
+        let mut viewers = Viewers::default();
+        viewers.joined(1, String::from("Person"), None, false);
+        viewers.joined(2, String::from("agent"), Some(SurfaceId(7)), true);
+        assert!(!viewers.sizes(2, &maximize(7, 800)));
+        assert!(viewers.sizes(1, &maximize(7, 1920)));
+        // Its keys still go to its window.
+        assert_eq!(viewers.focus(2), Some(SurfaceId(7)));
     }
 
     #[test]

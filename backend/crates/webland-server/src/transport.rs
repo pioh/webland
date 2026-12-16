@@ -157,6 +157,34 @@ struct Arrival {
     identity: Identity,
     /// The one window it shows, if it asked for one.
     window: Option<SurfaceId>,
+    /// An automated viewer, which follows the people's size.
+    agent: bool,
+}
+
+impl Arrival {
+    /// Log the viewer, and tell the compositor who it is and the one window
+    /// it shows if it asked for one, before anything it sends: its sizes and
+    /// keys are read by that.
+    fn announce(
+        self,
+        viewer: webland_compositor::Viewer,
+        peer: SocketAddr,
+        client: &mpsc::UnboundedSender<FromViewer>,
+    ) -> Identity {
+        let Self {
+            identity,
+            window,
+            agent,
+        } = self;
+        tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, ?window, agent, "viewer");
+        let _ = client.send(FromViewer::Joined {
+            viewer,
+            name: identity.name.clone(),
+            window,
+            agent,
+        });
+        identity
+    }
 }
 
 /// What a page asks for when it opens the socket.
@@ -164,6 +192,8 @@ struct Arrival {
 struct Opening {
     /// The one window it shows, when it was opened by a link to that window.
     window: Option<u64>,
+    /// `agent` for an automated viewer; anything else is a person.
+    viewer: Option<String>,
 }
 
 async fn ws_handler(
@@ -184,6 +214,7 @@ async fn ws_handler(
                 Arrival {
                     identity,
                     window: opening.window.map(SurfaceId),
+                    agent: opening.viewer.as_deref() == Some("agent"),
                 },
                 state.sink,
                 state.client,
@@ -332,15 +363,7 @@ async fn serve_connection(
     // size the desktop and send each one's keys where that one clicked.
     static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let Arrival { identity, window } = arrival;
-    tracing::info!(%peer, viewer, user = %identity.key, name = %identity.name, ?window, "viewer");
-    // Who it is, and the one window it shows if it asked for one, before
-    // anything it sends: the compositor reads its sizes and keys by that.
-    let _ = client_tx.send(FromViewer::Joined {
-        viewer,
-        name: identity.name.clone(),
-        window,
-    });
+    let identity = arrival.announce(viewer, peer, &client_tx);
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
     // at the end of this task.
@@ -679,6 +702,7 @@ mod tests {
                     name: String::from("test"),
                 },
                 window: None,
+                agent: false,
             },
             sink.clone(),
             client_tx,

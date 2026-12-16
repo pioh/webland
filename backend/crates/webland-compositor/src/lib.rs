@@ -2402,9 +2402,10 @@ fn drain_client(
                 viewer,
                 name,
                 window,
+                agent,
             } => {
-                tracing::info!(viewer, %name, ?window, "viewer joined");
-                state.viewers.joined(viewer, name, window);
+                tracing::info!(viewer, %name, ?window, agent, "viewer joined");
+                state.viewers.joined(viewer, name, window, agent);
                 continue;
             }
             FromViewer::Close(id) => {
