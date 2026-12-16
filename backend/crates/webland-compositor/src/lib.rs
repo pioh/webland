@@ -3024,11 +3024,26 @@ pub fn run_headless(
         // the cost of the client rendering into an untiled buffer. Querying
         // VA-API for the tiled modifiers it can import would be faster for the
         // client and is the upgrade path.
+        //
+        // That restriction only buys something when VA-API can encode at all.
+        // Where it cannot (NVIDIA's VA-API driver decodes only), every buffer is
+        // read back through the renderer anyway, and LINEAR-only is worse than
+        // useless: the NVIDIA driver will not allocate a linear buffer a client
+        // can also scan out, so Chromium's GPU process fails to create its
+        // swapchain, crashes three times and falls back to software rendering,
+        // WebGL included. Offer every modifier the renderer imports instead.
+        let zero_copy = encode::vaapi_encodes(&render_node());
+        if !zero_copy {
+            tracing::info!(
+                "VA-API cannot encode here; offering every dmabuf modifier the renderer imports"
+            );
+        }
         let formats: Vec<_> = renderer
             .dmabuf_formats()
             .iter()
             .filter(|format| {
-                format.modifier == Modifier::Linear && encode::imports(format.code as u32)
+                !zero_copy
+                    || (format.modifier == Modifier::Linear && encode::imports(format.code as u32))
             })
             .copied()
             .collect();

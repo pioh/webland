@@ -727,6 +727,16 @@ impl Drop for Encoder {
 /// owned by the [`Encoder`], so there is nothing here to free.
 unsafe extern "C" fn no_free(_opaque: *mut std::ffi::c_void, _data: *mut u8) {}
 
+/// Whether VA-API on this render node can encode H.264 at all, which is what
+/// decides whether clients should be steered towards buffers it can import.
+///
+/// Built once, at a size that costs nothing: a driver that only decodes (the
+/// NVIDIA one) opens the device fine and refuses only at the encoder.
+#[must_use]
+pub fn vaapi_encodes(node: &str) -> bool {
+    Encoder::new(node, 64, 64, 1_000_000, Input::Cpu, 0, 0).is_ok()
+}
+
 /// Whether a client buffer in this DRM fourcc can go straight to the encoder.
 ///
 /// The dmabuf global offers only these: a client offered more picks the richest
