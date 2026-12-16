@@ -202,6 +202,7 @@ If windows are arriving without the zero-copy path, `cargo run --manifest-path b
 | `WEBLAND_RENDER_NODE` | `/dev/dri/renderD128` | GPU to render and encode on |
 | `WEBLAND_BITRATE` | 8 Mbit/s | Ceiling for the encoder |
 | `WEBLAND_LAYOUT`, `WEBLAND_VARIANT` | host layout | Default xkb layout, until a browser picks its own in the settings |
+| `WEBLAND_AUTOSTART` | on | `0` keeps the session from starting the entries in `/etc/xdg/autostart` and `~/.config/autostart` |
 
 ## Using it from another machine
 

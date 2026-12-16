@@ -125,7 +125,15 @@ impl Applications {
 /// Start the session's autostart entries, as a desktop does at login: the
 /// network applet and the rest of the tray live there, and without them the
 /// tray stayed empty. A user entry hides the system one of the same name.
+///
+/// `WEBLAND_AUTOSTART=0` turns this off, for a session that should run only
+/// what it is asked to: on a shared or exposed machine the host's applets
+/// have no business starting in a desktop someone else may be looking at.
 pub fn autostart(env: &crate::spawn::Env) {
+    if !autostart_enabled(std::env::var("WEBLAND_AUTOSTART").ok().as_deref()) {
+        tracing::info!("autostart is off (WEBLAND_AUTOSTART)");
+        return;
+    }
     let home = home();
     let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let mut entries = std::collections::BTreeMap::new();
@@ -146,6 +154,15 @@ pub fn autostart(env: &crate::spawn::Env) {
             start_argv(&argv(&command, &home), env);
         }
     }
+}
+
+/// Whether `WEBLAND_AUTOSTART` leaves autostart on: anything but an explicit
+/// no, so unset keeps the old behaviour.
+fn autostart_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
 }
 
 /// The command an autostart entry runs, if it should run here.
@@ -626,6 +643,16 @@ mod tests {
         assert_eq!(sources(&dirs), Vec::<std::path::PathBuf>::new());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autostart_can_be_turned_off() {
+        assert!(super::autostart_enabled(None));
+        assert!(super::autostart_enabled(Some("1")));
+        assert!(super::autostart_enabled(Some("")));
+        assert!(!super::autostart_enabled(Some("0")));
+        assert!(!super::autostart_enabled(Some(" Off ")));
+        assert!(!super::autostart_enabled(Some("false")));
     }
 
     #[test]
