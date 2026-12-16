@@ -14,7 +14,9 @@
 //!
 //! The keyboard is the same story with the focus: there is one seat, and keys
 //! go wherever the browser that clicked last put it. Each viewer's own last
-//! choice is kept, so its keys go to the window it shows as focused.
+//! choice is kept, so its keys go to the window it shows as focused. Likewise
+//! its layout: each viewer's keys are read with the layout it picked, not the
+//! one another viewer picked last.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -56,6 +58,8 @@ struct Seen {
     /// The last `SetMaximized` or `SetSize` for each window, oldest first.
     windows: Vec<(SurfaceId, ClientMessage)>,
     focus: Option<SurfaceId>,
+    /// The xkb layout and variant this viewer types with, once it has said.
+    keymap: Option<(String, String)>,
 }
 
 impl Viewers {
@@ -71,6 +75,7 @@ impl Viewers {
                 refresh: None,
                 windows: Vec::new(),
                 focus: None,
+                keymap: None,
             }
         })
     }
@@ -99,6 +104,15 @@ impl Viewers {
 
     pub(crate) fn focus(&self, viewer: Viewer) -> Option<SurfaceId> {
         self.each.get(&viewer)?.focus
+    }
+
+    /// The keyboard layout this viewer's keys are read with.
+    pub(crate) fn set_keymap(&mut self, viewer: Viewer, keymap: (String, String)) {
+        self.seen(viewer).keymap = Some(keymap);
+    }
+
+    pub(crate) fn keymap(&self, viewer: Viewer) -> Option<&(String, String)> {
+        self.each.get(&viewer)?.keymap.as_ref()
     }
 
     /// `viewer` pressed a button or a key at `now`. When the sizer has been
@@ -167,6 +181,18 @@ mod tests {
             id: SurfaceId(id),
             size: Some(Size { width, height: 600 }),
         }
+    }
+
+    #[test]
+    fn each_viewer_keeps_its_own_layout() {
+        let mut viewers = Viewers::default();
+        viewers.set_keymap(1, (String::from("us"), String::new()));
+        viewers.set_keymap(2, (String::from("ru"), String::new()));
+        assert_eq!(viewers.keymap(1).map(|k| k.0.as_str()), Some("us"));
+        assert_eq!(viewers.keymap(2).map(|k| k.0.as_str()), Some("ru"));
+        assert_eq!(viewers.keymap(3), None);
+        viewers.left(2);
+        assert_eq!(viewers.keymap(2), None);
     }
 
     #[test]

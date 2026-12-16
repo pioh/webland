@@ -240,6 +240,9 @@ pub struct Webland {
     /// Who is watching, which of them sizes the desktop, and where each one
     /// last put the keyboard.
     viewers: viewers::Viewers,
+    /// The layout and variant the seat's keymap was built from: see
+    /// [`use_keymap`].
+    keymap: (String, String),
     /// Open popups (menus, tooltips, combobox lists) oldest first, so a
     /// submenu always follows the menu it came from.
     popups: Vec<PopupSurface>,
@@ -1278,13 +1281,54 @@ fn xkb_config() -> XkbConfig<'static> {
 }
 
 /// The layout and variant to use when the browser has not chosen one.
+///
+/// Read once: it is asked for with every key of a viewer that never picked a
+/// layout.
 fn default_layout() -> (String, String) {
-    let layout = std::env::var("WEBLAND_LAYOUT")
-        .ok()
-        .or_else(host_layout)
-        .unwrap_or_default();
-    let variant = std::env::var("WEBLAND_VARIANT").unwrap_or_default();
-    (layout, variant)
+    static DEFAULT: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            let layout = std::env::var("WEBLAND_LAYOUT")
+                .ok()
+                .or_else(host_layout)
+                .unwrap_or_default();
+            let variant = std::env::var("WEBLAND_VARIANT").unwrap_or_default();
+            (layout, variant)
+        })
+        .clone()
+}
+
+/// Put the seat on this viewer's keyboard layout before its key goes in.
+///
+/// There is one seat and so one keymap, switched when a key comes from a
+/// viewer on another layout; clients get the new keymap with that key, as they
+/// do when anyone switches layouts. A layout xkb refuses leaves the old one in
+/// place and the viewer on the default, rather than being compiled again for
+/// every key.
+fn use_keymap(state: &mut Webland, keyboard: &KeyboardHandle<Webland>, viewer: Viewer) {
+    let wanted = state
+        .viewers
+        .keymap(viewer)
+        .cloned()
+        .unwrap_or_else(default_layout);
+    if state.keymap == wanted {
+        return;
+    }
+    let config = XkbConfig {
+        layout: &wanted.0,
+        variant: &wanted.1,
+        ..XkbConfig::default()
+    };
+    match keyboard.set_xkb_config(state, config) {
+        Ok(()) => {
+            tracing::info!(viewer, layout = %wanted.0, variant = %wanted.1, "keyboard layout");
+            state.keymap = wanted;
+        }
+        Err(err) => {
+            tracing::warn!(?err, viewer, layout = %wanted.0, variant = %wanted.1, "keyboard layout refused");
+            state.viewers.set_keymap(viewer, default_layout());
+        }
+    }
 }
 
 /// The host's configured X11/xkb layout, as systemd records it.
@@ -2107,24 +2151,17 @@ fn drain_client(
             ClientMessage::CloseSurface { id } => closing.push(id),
             ClientMessage::Launch { id } => launching.push(id),
             ClientMessage::Run { command } => running.push(command),
-            // Applied in the drain, ahead of this batch's keys, so a key typed
-            // right after the change is read with the new layout.
+            // Kept for this viewer and put on the seat with its keys (see
+            // [`use_keymap`]): two people on different keyboards each type in
+            // their own layout, not in whichever one was picked last.
             ClientMessage::SetKeymap { layout, variant } => {
-                let (layout, variant) = if layout.is_empty() {
+                let keymap = if layout.is_empty() {
                     default_layout()
                 } else {
                     (layout, variant)
                 };
-                let config = XkbConfig {
-                    layout: &layout,
-                    variant: &variant,
-                    ..XkbConfig::default()
-                };
-                // An unknown layout is refused by xkb and the old one stays.
-                match keyboard.set_xkb_config(state, config) {
-                    Ok(()) => tracing::info!(%layout, %variant, "keyboard layout"),
-                    Err(err) => tracing::warn!(?err, %layout, %variant, "keyboard layout refused"),
-                }
+                tracing::info!(viewer, layout = %keymap.0, variant = %keymap.1, "viewer keyboard layout");
+                state.viewers.set_keymap(viewer, keymap);
             }
             // The tray lives on the session bus and is the server's business;
             // these are answered before they ever reach the compositor.
@@ -2262,6 +2299,9 @@ fn drain_client(
             }
             None => target.clone(),
         };
+        if matches!(event, InputEvent::Key { .. }) {
+            use_keymap(state, keyboard, viewer);
+        }
         // A surface the browser still holds and the compositor has already
         // dropped: skip it rather than deliver it somewhere it was not aimed.
         if let Some(surface) = surface {
@@ -3013,6 +3053,7 @@ pub fn run_winit(
         x11_restack: None,
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
+        keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         popup_windows: HashMap::new(),
@@ -3333,6 +3374,7 @@ pub fn run_headless(
         x11_restack: None,
         held_input: Vec::new(),
         viewers: viewers::Viewers::default(),
+        keymap: default_layout(),
         popups: Vec::new(),
         popup_manager: PopupManager::default(),
         popup_windows: HashMap::new(),
