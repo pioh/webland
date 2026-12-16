@@ -82,7 +82,8 @@ struct Seen {
     /// When it arrived or last pressed something.
     active: Instant,
     screen: Option<ClientMessage>,
-    refresh: Option<ClientMessage>,
+    /// The refresh of this viewer's screen, in millihertz.
+    refresh: Option<u32>,
     /// The last `SetMaximized` or `SetSize` for each window, oldest first.
     windows: Vec<(SurfaceId, ClientMessage)>,
     focus: Option<SurfaceId>,
@@ -235,7 +236,12 @@ impl Viewers {
         let solo = seen.solo;
         match message {
             ClientMessage::Resize { .. } => seen.screen = Some(message.clone()),
-            ClientMessage::RefreshRate { .. } => seen.refresh = Some(message.clone()),
+            // Kept, not applied: see [`Viewers::refresh`].
+            // Outside 30 to 360 Hz is a measurement gone wrong, not a screen.
+            ClientMessage::RefreshRate { millihertz } => {
+                seen.refresh = Some(*millihertz).filter(|rate| (30_000..=360_000).contains(rate));
+                return false;
+            }
             ClientMessage::SetMaximized { id, .. } | ClientMessage::SetSize { id, .. } => {
                 seen.windows.retain(|(window, _)| window != id);
                 seen.windows.push((*id, message.clone()));
@@ -249,6 +255,24 @@ impl Viewers {
             _ => return true,
         }
         solo.is_none() && self.sizer == Some(viewer)
+    }
+
+    /// The refresh to draw at, in millihertz: the fastest screen a person
+    /// watches on, or with nobody but agents watching, the fastest of theirs.
+    ///
+    /// Not the sizer's alone: someone looking at one window sizes nothing, and
+    /// their screen is as much in need of frames as the sizer's. A slower
+    /// screen gets more frames than it shows; a faster one held to the slower
+    /// one's pace waits up to a whole frame of it for each change.
+    pub(crate) fn refresh(&self) -> Option<u32> {
+        let fastest = |agents: bool| {
+            self.each
+                .values()
+                .filter(|seen| seen.agent == agents)
+                .filter_map(|seen| seen.refresh)
+                .max()
+        };
+        fastest(false).or_else(|| fastest(true))
     }
 
     /// The window this viewer last raised.
@@ -320,7 +344,6 @@ impl Viewers {
         };
         seen.screen
             .iter()
-            .chain(&seen.refresh)
             .chain(
                 seen.windows
                     .iter()
@@ -400,12 +423,13 @@ mod tests {
         let mut viewers = Viewers::default();
         viewers.joined(1, String::from("Person"), None, false);
         assert!(viewers.sizes(1, &resize(1920)));
-        assert!(viewers.sizes(1, &refresh(120_000)));
+        viewers.sizes(1, &refresh(120_000));
         viewers.joined(2, String::from("agent"), None, true);
         // Not the desktop, not a window, not the frame rate.
         assert!(!viewers.sizes(2, &resize(800)));
         assert!(!viewers.sizes(2, &maximize(7, 800)));
-        assert!(!viewers.sizes(2, &refresh(60_000)));
+        viewers.sizes(2, &refresh(60_000));
+        assert_eq!(viewers.refresh(), Some(120_000));
         // Pressing does not take it over, however long the person idles.
         let later = Instant::now() + IDLE + Duration::from_secs(1);
         assert_eq!(viewers.pressed(2, later), NOTHING);
@@ -413,11 +437,27 @@ mod tests {
         assert!(viewers.sizes(1, &resize(1600)));
         // With nobody else left, the agent may size, starting with what it
         // asked for.
-        assert_eq!(
-            viewers.left(1),
-            vec![resize(800), refresh(60_000), maximize(7, 800)]
-        );
+        assert_eq!(viewers.left(1), vec![resize(800), maximize(7, 800)]);
         assert!(viewers.sizes(2, &resize(1024)));
+        assert_eq!(viewers.refresh(), Some(60_000));
+    }
+
+    #[test]
+    fn the_fastest_screen_a_person_watches_sets_the_pace() {
+        let mut viewers = Viewers::default();
+        viewers.joined(1, String::from("Desktop"), None, false);
+        viewers.joined(2, String::from("One window"), Some(SurfaceId(7)), false);
+        viewers.joined(3, String::from("agent"), None, true);
+        assert_eq!(viewers.refresh(), None);
+        viewers.sizes(3, &refresh(240_000));
+        assert_eq!(viewers.refresh(), Some(240_000));
+        viewers.sizes(1, &refresh(60_000));
+        viewers.sizes(2, &refresh(120_000));
+        // The one-window viewer sizes nothing, and still sets the pace; the
+        // agent, whatever its screen, does not while people watch.
+        assert_eq!(viewers.refresh(), Some(120_000));
+        viewers.left(2);
+        assert_eq!(viewers.refresh(), Some(60_000));
     }
 
     #[test]

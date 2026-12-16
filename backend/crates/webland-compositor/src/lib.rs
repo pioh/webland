@@ -212,6 +212,8 @@ pub struct Webland {
     keyframe: bool,
     /// How often frame callbacks fire: the browser's refresh, once it says.
     frame_interval: std::time::Duration,
+    /// The browser's refresh, in millihertz, which the output reports.
+    refresh: i32,
     /// The surface the browser last raised, which is where input goes.
     focus: Option<SurfaceId>,
     /// The size to configure toplevels at, as the browser last reported it,
@@ -1523,23 +1525,26 @@ fn browser_output(dh: &DisplayHandle, size: (i32, i32)) -> Output {
         },
     );
     let _global = output.create_global::<Webland>(dh);
-    set_output_mode(&output, size, 1.0);
+    set_output_mode(&output, size, 1.0, 60_000);
     output
 }
 
 /// Point the output at a new size, as a monitor changing mode. The size is
 /// logical, as everything configured is; the mode is in device pixels.
-fn set_output_mode(output: &Output, (width, height): (i32, i32), scale: f64) {
+fn set_output_mode(output: &Output, (width, height): (i32, i32), scale: f64, refresh: i32) {
     #[allow(clippy::cast_possible_truncation)]
     let (width, height) = (
         (f64::from(width) * scale).round() as i32,
         (f64::from(height) * scale).round() as i32,
     );
-    // 60 Hz in millihertz: a number clients divide by, not one anything here
-    // paces to; the browser's acks are the real clock.
+    // The refresh of the screens watching ([`apply_refresh`]). A client paces
+    // its drawing to it: Chrome, with no presentation feedback to go by, takes
+    // its frame interval from the output's mode (`GetOutputRefreshInterval` in
+    // its `wayland_frame_manager.cc`), so a fixed 60 Hz held it to 60 frames a
+    // second for a 120 Hz screen too.
     let mode = Mode {
         size: (width, height).into(),
-        refresh: 60_000,
+        refresh,
     };
     output.change_current_state(
         Some(mode),
@@ -2434,7 +2439,7 @@ fn drain_client(
             FromViewer::Left(viewer) => {
                 state.keys.left(viewer);
                 for message in state.viewers.left(viewer) {
-                    size_request(state, &mut sizes, message);
+                    size_request(&mut sizes, message);
                 }
                 continue;
             }
@@ -2495,9 +2500,8 @@ fn drain_client(
                 }
             }
             ClientMessage::Resize { .. }
-            | ClientMessage::RefreshRate { .. }
             | ClientMessage::SetMaximized { .. }
-            | ClientMessage::SetSize { .. } => size_request(state, &mut sizes, message),
+            | ClientMessage::SetSize { .. } => size_request(&mut sizes, message),
             ClientMessage::Screenshot {
                 width,
                 height,
@@ -2531,7 +2535,9 @@ fn drain_client(
             ClientMessage::TrayActivate { .. }
             | ClientMessage::TrayMenuOpen { .. }
             | ClientMessage::TrayMenuClick { .. }
-            | ClientMessage::NotificationClose { .. } => {}
+            | ClientMessage::NotificationClose { .. }
+            // Kept per viewer and applied once the batch is in: see [`apply_refresh`].
+            | ClientMessage::RefreshRate { .. } => {}
         }
     }
     if focus_changed {
@@ -2701,10 +2707,35 @@ fn drain_client(
     if let Some(replay) = taken_over {
         let mut sizes = Sizes::default();
         for message in replay {
-            size_request(state, &mut sizes, message);
+            size_request(&mut sizes, message);
         }
         apply_sizes(state, known, sizes);
     }
+    apply_refresh(state);
+}
+
+/// Draw at the pace of the fastest screen watching ([`viewers::Viewers::refresh`]),
+/// and tell clients so through the output's mode.
+fn apply_refresh(state: &mut Webland) {
+    // Whole hertz: each page measures its screen a little differently, and a
+    // mode change goes out to every client.
+    let Some(millihertz) = state
+        .viewers
+        .refresh()
+        .map(|millihertz| (millihertz + 500) / 1000 * 1000)
+    else {
+        return;
+    };
+    #[allow(clippy::cast_possible_wrap)]
+    let refresh = millihertz as i32;
+    if state.refresh == refresh {
+        return;
+    }
+    state.refresh = refresh;
+    state.frame_interval =
+        std::time::Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
+    tracing::info!(millihertz, "refresh rate");
+    set_output_mode(&state.output, state.screen, state.scale, refresh);
 }
 
 /// What the browser asked the desktop's size to be, in one pass.
@@ -2716,9 +2747,9 @@ struct Sizes {
 }
 
 /// Take in one of the messages that size the desktop: `Resize`, `SetMaximized`
-/// and `SetSize` are collected to apply together, the refresh rate is set at
-/// once. Anything else is not one of them and is ignored.
-fn size_request(state: &mut Webland, sizes: &mut Sizes, message: ClientMessage) {
+/// and `SetSize` are collected to apply together. Anything else is not one of
+/// them and is ignored.
+fn size_request(sizes: &mut Sizes, message: ClientMessage) {
     match message {
         ClientMessage::Resize {
             size,
@@ -2729,12 +2760,6 @@ fn size_request(state: &mut Webland, sizes: &mut Sizes, message: ClientMessage) 
         } => sizes.resize = Some((size, scale, screen, maximized, framed)),
         ClientMessage::SetMaximized { id, size } => sizes.maximizing.push((id, size)),
         ClientMessage::SetSize { id, size } => sizes.sizing.push((id, size)),
-        // Outside 30 to 360 Hz is a measurement gone wrong, not a screen.
-        ClientMessage::RefreshRate { millihertz } if (30_000..=360_000).contains(&millihertz) => {
-            state.frame_interval =
-                std::time::Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz));
-            tracing::info!(millihertz, "browser refresh rate");
-        }
         _ => {}
     }
 }
@@ -2804,7 +2829,7 @@ fn apply_sizes(state: &mut Webland, known: &HashMap<ObjectId, Tracked>, sizes: S
         let screen = state.logical(screen);
         if state.screen != screen || rescaled {
             state.screen = screen;
-            set_output_mode(&state.output, screen, state.scale);
+            set_output_mode(&state.output, screen, state.scale, state.refresh);
             layer_map_for_output(&state.output).arrange();
         }
         state.maximized = state.logical(maximized);
@@ -3460,6 +3485,7 @@ pub fn run_winit(
         seat,
         keyframe: false,
         frame_interval: FRAME_INTERVAL,
+        refresh: 60_000,
         focus: None,
         size: configured_size(),
         maximized: configured_size(),
@@ -3784,6 +3810,7 @@ pub fn run_headless(
         seat,
         keyframe: false,
         frame_interval: FRAME_INTERVAL,
+        refresh: 60_000,
         focus: None,
         size: configured_size(),
         maximized: configured_size(),
