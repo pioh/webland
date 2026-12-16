@@ -225,7 +225,7 @@ impl Scene {
                     if let Some(anchor) = w.parent {
                         id = anchor.parent;
                     } else {
-                        return true;
+                        return !covered(ws, w);
                     }
                 } else {
                     return true;
@@ -323,4 +323,29 @@ impl Scene {
             .with_untracked(|ws| ws.iter().find(|w| w.id == id).map(|w| (w.x, w.y)))
             .unwrap_or((0, 0))
     }
+}
+
+/// Whether a window above `window` on its workspace hides all of it: one
+/// maximized over it, most often. Such a window is as out of sight as a
+/// minimized one, and was streamed at the full rate all the same: an
+/// animation behind the window in front cost the link hundreds of kilobytes
+/// a second with nothing on screen changing.
+fn covered(all: &[super::WindowState], window: &super::WindowState) -> bool {
+    let (width, height) =
+        super::geometry::frame_size(window.width, window.height, window.decorated);
+    let (left, top) = (f64::from(window.x), f64::from(window.y));
+    all.iter().any(|above| {
+        if above.id == window.id
+            || above.parent.is_some()
+            || above.overlay.is_some()
+            || above.minimized
+            || above.workspace != window.workspace
+            || above.z <= window.z
+        {
+            return false;
+        }
+        let (w, h) = super::geometry::frame_size(above.width, above.height, above.decorated);
+        let (x, y) = (f64::from(above.x), f64::from(above.y));
+        x <= left && y <= top && x + w >= left + width && y + h >= top + height
+    })
 }
