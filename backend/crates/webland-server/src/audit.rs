@@ -118,8 +118,13 @@ pub struct Audit {
 
 static AUDIT: OnceLock<Option<Audit>> = OnceLock::new();
 
-/// The journal, if there is anywhere to keep it.
+/// The journal, if there is anywhere to keep it. Never under test: the
+/// server's tests connect pages of their own, and would write them into the
+/// journal of whoever runs them.
 pub fn audit() -> Option<&'static Audit> {
+    if cfg!(test) {
+        return None;
+    }
     AUDIT
         .get_or_init(|| {
             let dir = default_dir()?;
