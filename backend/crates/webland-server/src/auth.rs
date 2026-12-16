@@ -96,6 +96,12 @@ pub const PROXY_USER_NAME: &str = "x-webland-user-name";
 #[derive(Debug)]
 pub struct Proxy {
     token_file: PathBuf,
+    /// The cookie a front door that cannot add headers sends instead of the
+    /// token (`WEBLAND_PROXY_COOKIE`; see [`crate::ticket`]), if one does.
+    cookie: Option<String>,
+    /// Where a page whose cookie is missing or out of date is sent to have it
+    /// renewed (`WEBLAND_PROXY_REFRESH`), with `next` saying where it was.
+    refresh: Option<String>,
 }
 
 impl Proxy {
@@ -119,7 +125,57 @@ impl Proxy {
     pub fn new(token_file: PathBuf) -> std::io::Result<Self> {
         read_password(&token_file)?;
         tracing::info!(file = %token_file.display(), "proxy: token file");
-        Ok(Self { token_file })
+        let setting = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let cookie = setting("WEBLAND_PROXY_COOKIE");
+        // Only a path on this site: the address is sent back as a redirect.
+        let refresh = setting("WEBLAND_PROXY_REFRESH")
+            .filter(|path| path.starts_with('/') && !path.starts_with("//"));
+        if let Some(cookie) = &cookie {
+            tracing::info!(%cookie, refresh = ?refresh, "proxy: a signed cookie also lets people in");
+        }
+        Ok(Self {
+            token_file,
+            cookie,
+            refresh,
+        })
+    }
+
+    /// Who the signed cookie on this request vouches for, if it carries a
+    /// valid one.
+    fn ticket(&self, request: &Request) -> Option<Identity> {
+        let name = self.cookie.as_deref()?;
+        let value = request
+            .headers()
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))?;
+        let key = read_password(&self.token_file).ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let ticket = crate::ticket::verify(value, key.as_bytes(), now)?;
+        Some(identity(&ticket.key, &ticket.name))
+    }
+
+    /// A page without a valid cookie goes to have one renewed; anything else
+    /// is refused at once, since a cookie running out is not someone guessing.
+    fn renew(&self, request: &Request) -> Response {
+        let page = request.method() == axum::http::Method::GET
+            && matches!(request.uri().path(), "/" | "/index.html");
+        match (&self.refresh, page) {
+            (Some(refresh), true) => {
+                let here = request
+                    .uri()
+                    .path_and_query()
+                    .map_or("/", axum::http::uri::PathAndQuery::as_str);
+                let to = format!("{refresh}?next={}", crate::ticket::encode_component(here));
+                (StatusCode::FOUND, [(axum::http::header::LOCATION, to)]).into_response()
+            }
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
     }
 }
 
@@ -359,6 +415,14 @@ pub async fn require_proxy(
         None => false,
     };
     if !passed {
+        // No token, but perhaps the cookie a front door without headers sends.
+        if proxy.cookie.is_some() && !request.headers().contains_key(PROXY_TOKEN) {
+            let Some(identity) = proxy.ticket(&request) else {
+                return proxy.renew(&request);
+            };
+            request.extensions_mut().insert(identity);
+            return next.run(request).await;
+        }
         tracing::warn!(path = %request.uri().path(), "proxy: request without the token refused");
         tokio::time::sleep(REFUSAL).await;
         return StatusCode::UNAUTHORIZED.into_response();
@@ -368,8 +432,7 @@ pub async fn require_proxy(
     next.run(request).await
 }
 
-/// Who the proxy says is asking. The key is kept to characters a log line and
-/// a file name can carry; the name is decoded and kept printable.
+/// Who the proxy says is asking, from its headers.
 fn proxied_identity(headers: &HeaderMap) -> Identity {
     let header = |name: &str| {
         headers
@@ -377,7 +440,13 @@ fn proxied_identity(headers: &HeaderMap) -> Identity {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
     };
-    let key: String = header(PROXY_USER)
+    identity(header(PROXY_USER), &percent_decode(header(PROXY_USER_NAME)))
+}
+
+/// An identity from what a proxy said. The key is kept to characters a log
+/// line and a file name can carry; the name is kept printable.
+fn identity(key: &str, name: &str) -> Identity {
+    let key: String = key
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .take(64)
@@ -387,11 +456,7 @@ fn proxied_identity(headers: &HeaderMap) -> Identity {
     } else {
         key
     };
-    let name: String = percent_decode(header(PROXY_USER_NAME))
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
+    let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
     let name = name.trim().to_owned();
     Identity {
         name: if name.is_empty() { key.clone() } else { name },

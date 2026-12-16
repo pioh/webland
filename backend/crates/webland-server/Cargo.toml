@@ -27,6 +27,11 @@ axum = { version = "0.8.9", features = ["ws"] }
 pam = "0.7"
 users = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
+# The signed cookie a proxy's front door may send instead of its token (see
+# `ticket`): its claims are JSON in base64url, signed with HMAC-SHA256.
+serde_json = "1.0.157"
+base64 = "0.22.1"
+sha2 = "0.10.9"
 # Serves the built frontend in production, so one process is the whole site.
 tower-http = { version = "0.7.1", features = ["fs"] }
 

@@ -2973,10 +2973,13 @@ name = "webland-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
  "futures-util",
  "pam",
  "png",
  "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tower-http",

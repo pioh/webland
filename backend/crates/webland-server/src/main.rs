@@ -13,6 +13,7 @@
 mod audio;
 mod auth;
 mod notify;
+mod ticket;
 mod transport;
 mod tray;
 mod wallpaper;
