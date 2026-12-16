@@ -12,6 +12,7 @@
 
 mod audio;
 mod auth;
+mod family;
 mod notify;
 mod ticket;
 mod transport;

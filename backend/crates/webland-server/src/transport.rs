@@ -363,6 +363,7 @@ async fn serve_connection(
     // size the desktop and send each one's keys where that one clicked.
     static NEXT_VIEWER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let viewer = NEXT_VIEWER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let solo = arrival.window;
     let identity = arrival.announce(viewer, peer, &client_tx);
     // This browser's own audio stream, for as long as it
     // is connected: the capture stops when `_audio` drops
@@ -398,9 +399,13 @@ async fn serve_connection(
     let mut frames = sink.subscribe();
     let to_browser = connection.sender();
     let mut pump = tokio::spawn(async move {
+        let mut family = crate::family::Family::default();
         loop {
             match frames.recv().await {
                 Ok(message) => {
+                    if solo.is_some_and(|solo| !family.sends(&message, solo)) {
+                        continue;
+                    }
                     if !send_or_stall(&to_browser, message).await {
                         tracing::warn!(%peer, "browser stopped reading; dropping it");
                         return;
