@@ -414,12 +414,26 @@ impl XdgShellHandler for Webland {
     ///
     /// The positioner does the placing, anchor rectangle, gravity and offset,
     /// all of it relative to the parent's window geometry, and smithay works
-    /// the rectangle out. Nothing here constrains it to the screen: the browser
-    /// knows where the parent window actually sits and the compositor does not.
+    /// the rectangle out. As a rule nothing here constrains it to the screen:
+    /// the browser knows where the parent window actually sits and the
+    /// compositor does not.
+    ///
+    /// A popup of a maximized window is kept inside that window, by the
+    /// positioner's own rules: the window is the desktop, so a menu past its
+    /// edge is a menu past the screen's. Chrome's main menu, longer than a
+    /// short browser window, ran off the bottom of the page and its last items
+    /// could not be reached. Any other window may sit anywhere in the browser,
+    /// which only the browser knows, so its popups go where the client asked.
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         tell_scale(surface.wl_surface(), self.scale);
+        let geometry = match popup_bounds(self, &surface) {
+            Some((target, _)) if on_maximized_window(self, &surface) => {
+                positioner.get_unconstrained_geometry(target)
+            }
+            _ => positioner.get_geometry(),
+        };
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = geometry;
         });
         // An error means the popup is already mapped, which is not ours to
         // configure a second time.
@@ -1685,6 +1699,51 @@ fn x11_menu_anchor(
     })
 }
 
+/// The rectangle a popup is kept inside, in the coordinates its positioner
+/// works in: its window's, as seen from the popup's parent, which for a
+/// submenu is the menu it came from, somewhere inside the window. With it, the
+/// window's size, which is what decides when to place the popup again.
+fn popup_bounds(
+    state: &Webland,
+    popup: &PopupSurface,
+) -> Option<(Rectangle<i32, Logical>, smithay::utils::Size<i32, Logical>)> {
+    let root = find_popup_root_surface(&PopupKind::Xdg(popup.clone())).ok()?;
+    let window = window_geometry(&root)?;
+    let parents = ancestry(popup.get_parent_surface(), |surface| {
+        state
+            .popups
+            .iter()
+            .find(|p| p.wl_surface() == surface)
+            .and_then(PopupSurface::get_parent_surface)
+    });
+    let offset = parents
+        .iter()
+        .filter_map(|surface| state.popups.iter().find(|p| p.wl_surface() == surface))
+        .fold(Point::<i32, Logical>::from((0, 0)), |at, parent| {
+            at + parent.with_pending_state(|s| s.geometry.loc)
+        });
+    Some((
+        Rectangle::new(Point::from((-offset.x, -offset.y)), window.size),
+        window.size,
+    ))
+}
+
+/// Whether a popup belongs to a maximized window, which fills the desktop, so
+/// that keeping the popup inside the window keeps it on the screen.
+fn on_maximized_window(state: &Webland, popup: &PopupSurface) -> bool {
+    let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+        return false;
+    };
+    state
+        .xdg_shell_state
+        .toplevel_surfaces()
+        .iter()
+        .find(|toplevel| toplevel.wl_surface() == &root)
+        .is_some_and(|toplevel| {
+            toplevel.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Maximized))
+        })
+}
+
 /// Place open popups again when their window changes size.
 ///
 /// A popup is placed once, against its window as it was when it opened, and
@@ -1696,41 +1755,24 @@ fn x11_menu_anchor(
 /// the window. A client with a reactive positioner is told the new placement;
 /// for the rest it is only where the browser shows the menu.
 ///
-/// Only once the window changed: at first a menu may hang past its window's
-/// edge, and that is where the client asked for it.
+/// Only once the window changed: when it opens, a menu is kept inside its
+/// window only if that window fills the desktop (see `new_popup`).
 fn reconstrain_popups(state: &mut Webland) {
     state
         .popup_windows
         .retain(|id, _| state.popups.iter().any(|p| p.wl_surface().id() == *id));
+    let mut moved = Vec::new();
     for popup in &state.popups {
-        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+        let Some((target, window)) = popup_bounds(state, popup) else {
             continue;
         };
-        let Some(window) = window_geometry(&root) else {
-            continue;
-        };
-        let placed = state
-            .popup_windows
-            .insert(popup.wl_surface().id(), window.size);
-        if placed.is_none_or(|size| size == window.size) {
+        moved.push((popup.clone(), target, window));
+    }
+    for (popup, target, window) in moved {
+        let placed = state.popup_windows.insert(popup.wl_surface().id(), window);
+        if placed.is_none_or(|size| size == window) {
             continue;
         }
-        // The positioner works relative to the parent, which for a submenu is
-        // the menu it came from, somewhere inside the window.
-        let parents = ancestry(popup.get_parent_surface(), |surface| {
-            state
-                .popups
-                .iter()
-                .find(|p| p.wl_surface() == surface)
-                .and_then(PopupSurface::get_parent_surface)
-        });
-        let offset = parents
-            .iter()
-            .filter_map(|surface| state.popups.iter().find(|p| p.wl_surface() == surface))
-            .fold(Point::<i32, Logical>::from((0, 0)), |at, parent| {
-                at + parent.with_pending_state(|s| s.geometry.loc)
-            });
-        let target = Rectangle::new(Point::from((-offset.x, -offset.y)), window.size);
         popup.with_pending_state(|s| {
             s.geometry = s.positioner.get_unconstrained_geometry(target);
         });
