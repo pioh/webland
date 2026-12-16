@@ -7,6 +7,8 @@ pub fn evdev_button(button: i16) -> Option<u32> {
         0 => Some(0x110), // BTN_LEFT
         1 => Some(0x112), // BTN_MIDDLE
         2 => Some(0x111), // BTN_RIGHT
+        3 => Some(0x113), // BTN_SIDE: the browser's back button
+        4 => Some(0x114), // BTN_EXTRA: and forward
         _ => None,
     }
 }
@@ -116,6 +118,8 @@ pub fn evdev_key(code: &str) -> Option<u32> {
         "PageUp" => 104,
         "ArrowLeft" => 105,
         "ArrowRight" => 106,
+        "BrowserBack" => 158,    // KEY_BACK
+        "BrowserForward" => 159, // KEY_FORWARD
         "End" => 107,
         "ArrowDown" => 108,
         "PageDown" => 109,

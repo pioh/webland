@@ -9,6 +9,7 @@
 
 mod clipboard;
 mod dom;
+mod history;
 mod keyboard;
 mod keymap;
 mod layout;

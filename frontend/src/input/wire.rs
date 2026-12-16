@@ -20,6 +20,7 @@ pub fn wire(
     super::pointer::install(container, scene, transport, latency);
     super::wheel::install(scene, transport);
     super::keyboard::install(scene, transport, latency);
+    super::history::install(transport);
 }
 
 pub fn send(transport: &WebSocketTransport, event: InputEvent) {
