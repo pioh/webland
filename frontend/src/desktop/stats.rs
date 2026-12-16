@@ -79,7 +79,7 @@ pub fn Stats(
         </span>
         {move || photon.get().map(|(median, worst, samples)| view! {
             <span class="stats photon" title=format!(
-                "Click-to-photon: {median:.0} ms median, {worst:.0} ms worst ({samples} samples)"
+                "Input to photon: from a key or click to the next frame of the focused window; input with no such frame within 1 s is not counted. {median:.0} ms median, {worst:.0} ms worst ({samples} samples)"
             )>
                 {format!("{median:.0} ms")}
             </span>

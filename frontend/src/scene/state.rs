@@ -401,9 +401,32 @@ impl Scene {
             view.renderer
                 .borrow_mut()
                 .handle(ServerMessage::SurfaceFrame(frame));
-            self.latency.frame_drawn();
+            self.latency.frame_drawn(self.in_focus(id.0));
             self.presented(id);
         }
+    }
+
+    /// Whether a surface is the focused window or hangs off it (a menu of it),
+    /// which is where keys and clicks go.
+    fn in_focus(&self, id: u64) -> bool {
+        // A page for one window sends its keys there, whatever it raised.
+        let Some(focused) = super::solo_window().or_else(|| self.focused.get_untracked()) else {
+            return false;
+        };
+        self.windows.with_untracked(|windows| {
+            let mut at = id;
+            for _ in 0..16 {
+                if at == focused {
+                    return true;
+                }
+                let Some(parent) = windows.iter().find(|w| w.id == at).and_then(|w| w.parent)
+                else {
+                    return false;
+                };
+                at = parent.parent.0;
+            }
+            false
+        })
     }
 
     /// Give a window's canvas a renderer, once Leptos has mounted it.
@@ -437,7 +460,7 @@ impl Scene {
         let scene = self.clone();
         let decoder = Decoder::new(move |frame| {
             drawing.borrow_mut().draw_video_frame(frame);
-            drawn.frame_drawn();
+            drawn.frame_drawn(scene.in_focus(id));
             // On screen now, and only now: this is the ack that asks the
             // compositor for the next frame of this surface.
             scene.presented(SurfaceId(id));

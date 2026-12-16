@@ -5,17 +5,24 @@
 //! already the shared clock the roadmap asks for, and nothing has to be
 //! synchronised with the compositor.
 //!
-//! Attribution is by adjacency: an idle Webland sends no frames at all, so the
-//! first frame drawn after an input is the frame that input caused. That breaks
-//! down under a continuously animating client, where some frame would have
-//! arrived anyway and the number comes out flattering. It is honest for the
-//! thing Phase 3 cares about (typing, clicking, dragging) and dishonest for
-//! video, so read it as interaction latency and not as a frame time.
+//! Attribution is by adjacency, within the window the input went to: the first
+//! frame of the focused window drawn after a key or a click is the frame that
+//! input caused. Frames of any other window do not count, so a clock ticking or
+//! a video playing elsewhere cannot answer for a keystroke. An input that
+//! changes nothing on screen gets no frame, and after [`MAX_WAIT`] it is
+//! dropped rather than paired with whatever frame comes next: pairing it later
+//! read a mouse click on a still page as seconds of latency. Inside the
+//! focused window an animating page still flatters the number, so read it as
+//! interaction latency and not as a frame time.
 
 use std::cell::{Cell, RefCell};
 
 /// How many samples the summary is computed over.
 const WINDOW: usize = 60;
+
+/// How long an input waits for its frame before it is taken to have changed
+/// nothing on screen, in milliseconds.
+const MAX_WAIT: f64 = 1000.0;
 
 /// Input-to-frame timing over a rolling window.
 #[derive(Debug, Default)]
@@ -37,20 +44,32 @@ impl Latency {
     /// faster than frames come back, and timing the newest against the next
     /// frame would measure the tail of the burst rather than the round trip.
     pub fn input_sent(&self) {
-        if self.pending.get().is_none() {
-            self.pending.set(now());
+        let now = now();
+        let waiting = self
+            .pending
+            .get()
+            .zip(now)
+            .is_some_and(|(sent, now)| now - sent < MAX_WAIT);
+        if !waiting {
+            self.pending.set(now);
         }
     }
 
-    /// A frame reached the screen. Returns the latency it closed, if any.
-    pub fn frame_drawn(&self) -> Option<f64> {
-        let sent = self.pending.take()?;
+    /// A frame reached the screen; `focused` says whether it is the focused
+    /// window's, the one input goes to. Returns the latency it closed, if any.
+    pub fn frame_drawn(&self, focused: bool) -> Option<f64> {
+        let sent = self.pending.get()?;
         let elapsed = now()? - sent;
-        // A negative or absurd sample means the clock or the pairing is wrong;
-        // recording it would quietly poison the median.
-        if !(0.0..10_000.0).contains(&elapsed) {
+        // Waited too long: that input changed nothing on screen. A negative
+        // sample means the clock is wrong. Neither is recorded.
+        if !(0.0..MAX_WAIT).contains(&elapsed) {
+            self.pending.set(None);
             return None;
         }
+        if !focused {
+            return None;
+        }
+        self.pending.set(None);
         let mut samples = self.samples.borrow_mut();
         samples.push(elapsed);
         if samples.len() > WINDOW {
