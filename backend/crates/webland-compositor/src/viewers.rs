@@ -128,7 +128,7 @@ impl Viewers {
         }
         self.sizer = self.present.first().copied();
         tracing::info!(viewer, next = ?self.sizer, "the viewer sizing the desktop left");
-        self.sizer.map(|next| self.replay(next)).unwrap_or_default()
+        self.sizer.map_or_default(|next| self.replay(next))
     }
 
     fn replay(&self, viewer: Viewer) -> Vec<ClientMessage> {
