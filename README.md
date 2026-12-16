@@ -8,6 +8,8 @@ A Wayland compositor that uses a web browser as its screen. Linux applications r
 
 </div>
 
+> This is a fork for a shared desktop behind a reverse proxy: single-window pages, agents alongside people, a keyboard lease, an audit journal, NVENC and more. See [FORK.md](FORK.md) for what it adds.
+
 ## Features
 
 - **One stream per window**: each window is its own H.264 stream, encoded on the GPU with VA-API straight from the memory the application drew into, and decoded by the browser with WebCodecs; on NVIDIA, whose VA-API driver only decodes, windows are read back and encoded with NVENC instead
