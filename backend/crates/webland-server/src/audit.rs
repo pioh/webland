@@ -1,9 +1,9 @@
 //! Who came and went, and which windows opened and closed at whose hand: a
 //! journal for the page that lists the windows (`GET /api/audit`).
 //!
-//! Kept as JSON lines in `WEBLAND_AUDIT_FILE`, or `webland/audit.jsonl` under
-//! the XDG state directory. At [`ROTATE_AT`] the file becomes `<file>.1`,
-//! replacing the one before, so at most twice that is ever kept.
+//! Kept as JSON lines, a file a day (`YYYY-MM-DD.jsonl`, UTC) in
+//! `WEBLAND_AUDIT_DIR`, or `webland/audit` under the XDG state directory.
+//! Days older than [`KEEP_DAYS`] are deleted.
 //!
 //! Windows are what the compositor announces as windows: menus and tooltips
 //! are not, dialogs are. Who opened or closed one is whoever asked for it
@@ -21,8 +21,10 @@ use webland_protocol::ServerMessage;
 
 use crate::auth::Identity;
 
-/// The size at which the journal starts a new file.
-const ROTATE_AT: u64 = 2 * 1024 * 1024;
+/// How many days of the journal are kept.
+const KEEP_DAYS: u64 = 90;
+
+const DAY_MS: u64 = 86_400_000;
 
 /// How long after a request a new window is taken to be its answer: an
 /// application started cold takes a few seconds to show one.
@@ -104,10 +106,12 @@ struct State {
     announced: HashMap<u64, Opening>,
     /// Every window written down as open, with its title.
     open: HashMap<u64, String>,
+    /// The day old files were last looked for.
+    pruned: String,
 }
 
 pub struct Audit {
-    file: PathBuf,
+    dir: PathBuf,
     started: Instant,
     state: Mutex<State>,
 }
@@ -118,15 +122,13 @@ static AUDIT: OnceLock<Option<Audit>> = OnceLock::new();
 pub fn audit() -> Option<&'static Audit> {
     AUDIT
         .get_or_init(|| {
-            let file = default_file()?;
-            if let Some(dir) = file.parent()
-                && let Err(err) = std::fs::create_dir_all(dir)
-            {
+            let dir = default_dir()?;
+            if let Err(err) = std::fs::create_dir_all(&dir) {
                 tracing::warn!(%err, dir = %dir.display(), "audit: no directory for the journal");
                 return None;
             }
-            tracing::info!(file = %file.display(), "audit: journal");
-            Some(Audit::new(file))
+            tracing::info!(dir = %dir.display(), "audit: journal");
+            Some(Audit::new(dir))
         })
         .as_ref()
 }
@@ -153,9 +155,9 @@ pub fn left(identity: &Identity, window: Option<SurfaceId>, agent: bool) {
     }
 }
 
-fn default_file() -> Option<PathBuf> {
-    if let Some(file) = std::env::var_os("WEBLAND_AUDIT_FILE").filter(|f| !f.is_empty()) {
-        return Some(PathBuf::from(file));
+fn default_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WEBLAND_AUDIT_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
     }
     let state = std::env::var_os("XDG_STATE_HOME")
         .filter(|d| !d.is_empty())
@@ -165,7 +167,23 @@ fn default_file() -> Option<PathBuf> {
                 .filter(|d| !d.is_empty())
                 .map(|home| PathBuf::from(home).join(".local/state"))
         })?;
-    Some(state.join("webland/audit.jsonl"))
+    Some(state.join("webland/audit"))
+}
+
+/// The UTC day `ms` falls on, as `YYYY-MM-DD`: the civil-from-days
+/// conversion of H. Hinnant's "chrono-Compatible Low-Level Date Algorithms".
+fn day(ms: u64) -> String {
+    let days = i64::try_from(ms / DAY_MS).unwrap_or(i64::MAX / 2);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn now_ms() -> u64 {
@@ -177,9 +195,9 @@ fn now_ms() -> u64 {
 }
 
 impl Audit {
-    fn new(file: PathBuf) -> Self {
+    fn new(dir: PathBuf) -> Self {
         Self {
-            file,
+            dir,
             started: Instant::now(),
             state: Mutex::new(State::default()),
         }
@@ -350,10 +368,20 @@ impl Audit {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn rotated(&self) -> PathBuf {
-        let mut name = self.file.clone().into_os_string();
-        name.push(".1");
-        PathBuf::from(name)
+    /// The days kept, newest first, as their file names' stems.
+    fn days(&self) -> Vec<String> {
+        let mut days: Vec<String> = std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name.strip_suffix(".jsonl")?;
+                (stem.len() == 10 && stem.as_bytes()[4] == b'-').then(|| stem.to_owned())
+            })
+            .collect();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        days
     }
 
     fn write(&self, event: &Event) {
@@ -361,47 +389,65 @@ impl Audit {
             return;
         };
         line.push('\n');
-        // One writer at a time, so the rotation and the append agree.
-        let _state = self.lock();
-        if std::fs::metadata(&self.file).is_ok_and(|meta| meta.len() >= ROTATE_AT)
-            && let Err(err) = std::fs::rename(&self.file, self.rotated())
-        {
-            tracing::warn!(%err, "audit: could not rotate the journal");
+        // One writer at a time, so the pruning and the append agree.
+        let mut state = self.lock();
+        let today = day(event.at);
+        if state.pruned != today {
+            let oldest = day(event.at.saturating_sub(KEEP_DAYS * DAY_MS));
+            for old in self.days().into_iter().filter(|stem| *stem < oldest) {
+                let _ = std::fs::remove_file(self.dir.join(format!("{old}.jsonl")));
+            }
+            state.pruned.clone_from(&today);
         }
         let appended = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.file)
+            .open(self.dir.join(format!("{today}.jsonl")))
             .and_then(|mut file| file.write_all(line.as_bytes()));
         if let Err(err) = appended {
             tracing::warn!(%err, "audit: could not write the journal");
         }
     }
 
-    /// Events from `since` on (milliseconds since the epoch), oldest first,
-    /// at most `limit` of them, the newest if there are more.
-    pub fn read(&self, since: u64, limit: usize) -> Vec<Event> {
+    /// Events from `since` (milliseconds since the epoch) up to, not
+    /// including, `before`, newest first, at most `limit` of them.
+    pub fn read(&self, since: u64, before: Option<u64>, limit: usize) -> Vec<Event> {
         let _state = self.lock();
-        let mut events: Vec<Event> = [self.rotated(), self.file.clone()]
-            .iter()
-            .flat_map(|path| lines(path))
-            .filter(|event| event.at >= since)
-            .collect();
-        let skip = events.len().saturating_sub(limit);
-        events.drain(..skip);
+        let before = before.unwrap_or(u64::MAX);
+        let (first, last) = (day(since), day(before.saturating_sub(1)));
+        let mut events = Vec::new();
+        for stem in self.days() {
+            if stem > last {
+                continue;
+            }
+            if stem < first || events.len() >= limit {
+                break;
+            }
+            let mut found: Vec<Event> = lines(&self.dir.join(format!("{stem}.jsonl")))
+                .into_iter()
+                .filter(|event| event.at >= since && event.at < before)
+                .collect();
+            found.reverse();
+            events.extend(found);
+        }
+        events.sort_by_key(|event| std::cmp::Reverse(event.at));
+        events.truncate(limit);
         events
     }
 }
 
-/// What `GET /api/audit` takes: events from `since` (milliseconds since the
-/// epoch), at most `limit` (200 if not said, never more than 1000).
+/// What `GET /api/audit` takes: events from `since` and before `before`
+/// (milliseconds since the epoch), at most `limit` (200 if not said, never
+/// more than 1000).
 #[derive(serde::Deserialize)]
 pub struct Query {
     since: Option<u64>,
+    before: Option<u64>,
     limit: Option<usize>,
 }
 
-/// `GET /api/audit`: the journal, oldest first.
+/// `GET /api/audit`: the journal, newest first; `before` set to the oldest
+/// one shown gives the page of events before it.
 pub async fn get(
     axum::extract::Query(query): axum::extract::Query<Query>,
 ) -> axum::response::Response {
@@ -411,7 +457,8 @@ pub async fn get(
     };
     let since = query.since.unwrap_or(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
-    match tokio::task::spawn_blocking(move || audit.read(since, limit)).await {
+    let before = query.before;
+    match tokio::task::spawn_blocking(move || audit.read(since, before, limit)).await {
         Ok(events) => axum::Json(events).into_response(),
         Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -475,10 +522,32 @@ mod tests {
     }
 
     #[test]
+    fn days_are_utc_dates() {
+        assert_eq!(day(0), "1970-01-01");
+        assert_eq!(day(951_782_400_000), "2000-02-29");
+        assert_eq!(day(1_797_442_314_418), "2026-12-16");
+        assert_eq!(day(4_102_444_799_000), "2099-12-31");
+    }
+
+    #[test]
+    fn old_days_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("webland-audit-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2000-01-01.jsonl"), "").unwrap();
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        let audit = Audit::new(dir.clone());
+        audit.joined(&person("ann"), None, false);
+        assert!(!dir.join("2000-01-01.jsonl").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert_eq!(audit.days(), vec![day(now_ms())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn who_came_and_what_opened_and_closed() {
         let dir = std::env::temp_dir().join(format!("webland-audit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut audit = Audit::new(dir.join("audit.jsonl"));
+        let mut audit = Audit::new(dir.clone());
         audit.started -= STARTING;
         let ann = person("ann");
 
@@ -498,7 +567,8 @@ mod tests {
         audit.observe(&ServerMessage::SurfaceDestroyed { id: SurfaceId(1) });
         audit.left(&ann, Some(SurfaceId(2)), false);
 
-        let events = audit.read(0, 100);
+        let mut events = audit.read(0, None, 100);
+        events.reverse();
         let summary: Vec<(String, Option<String>, Option<u64>, String)> = events
             .iter()
             .map(|e| {
@@ -523,8 +593,12 @@ mod tests {
             ]
         );
         assert_eq!(events[2].window.as_ref().unwrap().title, "News");
-        assert_eq!(audit.read(0, 2).len(), 2);
-        assert_eq!(audit.read(events[5].at + 1, 100), Vec::new());
+        // Newest first, and the page before the oldest one shown.
+        let newest = audit.read(0, None, 2);
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest[0], events[5]);
+        assert_eq!(audit.read(0, Some(events[0].at), 100), Vec::new());
+        assert_eq!(audit.read(events[5].at + 1, None, 100), Vec::new());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
